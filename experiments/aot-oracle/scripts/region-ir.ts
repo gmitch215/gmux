@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { follow } from './bounds.ts';
+import { ending, functions } from './functions.ts';
 
 /**
  * What lift.ts (C) and emit.ts (wasm) both read from a hot-block dump: the IR's ops, the blocks of a region and their
@@ -44,7 +45,11 @@ export interface Block {
 }
 
 export function parse(path: string): Block[] {
-	const lines = readFileSync(path, 'utf8').split('\n');
+	return parseText(readFileSync(path, 'utf8'));
+}
+
+export function parseText(text: string): Block[] {
+	const lines = text.split('\n');
 	const blocks: Block[] = [];
 	for (let i = 0; i < lines.length; i++) {
 		const m = lines[i]!.match(/^block (\w+) (\w+) (\w+) (\d+) (\d+)$/);
@@ -107,6 +112,49 @@ export function selectBlocks(path: string, ranges: Ranges | undefined, coverage:
 		covered += weight(b);
 	}
 	return { all, chosen, share: Number(covered) / Number(total) };
+}
+
+// the blocks by shape: from each function's entry, the blocks reached over the edges whose share of the branch's runs is
+// at least `cut`; the other arm and any block not reached is left out (a region exits there). Needs the dump's branch counts.
+export function selectShape(path: string, cut: number) {
+	const all = parse(path);
+	if (!all.some((b) => b.taken !== undefined)) throw new Error(`${path} has no branch counts; take the dump with KB_TRACE > 1 (the default)`);
+	const byPc = new Map(all.map((b) => [b.pc, b]));
+	const program = all.reduce((m, b) => (b.pc < m ? b.pc : m), all[0]!.pc);
+	const chosen = new Set<bigint>();
+	const succ = (b: Block): bigint[] => {
+		const end = ending(b, op);
+		if (end === 'branch') {
+			const n = (b.taken ?? 0n) + (b.fall ?? 0n);
+			if (n === 0n) return [];
+			const out: bigint[] = [];
+			if (Number(b.taken ?? 0n) / Number(n) >= cut) out.push(b.target);
+			if (Number(b.fall ?? 0n) / Number(n) >= cut) out.push(b.next);
+			return out;
+		}
+		if (end === 'call' || end === 'indirect-call' || end === 'fall' || end === 'syscall') return [b.next];
+		if (end === 'jump') {
+			const t = constJump(b);
+			return t === undefined ? [] : [t];
+		}
+		return [];
+	};
+	for (const f of functions(all, op, program)) {
+		const inFn = new Set(f.blocks.map((b) => b.pc));
+		const stack = [f.entry];
+		while (stack.length) {
+			const pc = stack.pop()!;
+			const b = byPc.get(pc);
+			if (chosen.has(pc) || !inFn.has(pc) || !b || !liftable(b)) continue;
+			chosen.add(pc);
+			stack.push(...succ(b));
+		}
+	}
+	const chosenBlocks = all.filter((b) => chosen.has(b.pc));
+	const weight = (b: Block) => b.runs * BigInt(b.ins.length);
+	const total = all.reduce((s, b) => s + weight(b), 0n);
+	const covered = chosenBlocks.reduce((s, b) => s + weight(b), 0n);
+	return { all, chosen: chosenBlocks, share: Number(covered) / Number(total) };
 }
 
 // the constant a block's final jump goes to (a MOVI into the jump's register just before), if it has one
@@ -598,5 +646,173 @@ export function findLoops(succ: number[][], runs: bigint[]): { loops: Loop[]; of
 	};
 	decompose(succ.map((_, j) => j), -1);
 	return { loops, of };
+}
+// #endregion
+
+// #region fingerprints (K20-1)
+// a loop's normal form: its blocks in preorder from the header over the in-loop edges (the taken arm first), registers
+// and memory groups renumbered by first use, immediates and widths kept, rsp and the zero register fixed, pcs dropped.
+// An op outside REG_FIELDS refuses the loop: its operand fields are not known here.
+const REG_FIELDS: Record<string, ('a' | 'b' | 'c')[]> = {
+	MOVI: ['a'],
+	MOV: ['a', 'b'],
+	ZEXT: ['a', 'b'],
+	SEXT: ['a', 'b'],
+	BSWAP: ['a', 'b'],
+	CLZ: ['a', 'b'],
+	CTZ: ['a', 'b'],
+	POPCNT: ['a', 'b'],
+	LD: ['a', 'b'],
+	LDS: ['a', 'b'],
+	ST: ['a', 'b'],
+	ADD: ['a', 'b', 'c'],
+	SUB: ['a', 'b', 'c'],
+	AND: ['a', 'b', 'c'],
+	OR: ['a', 'b', 'c'],
+	XOR: ['a', 'b', 'c'],
+	SHL: ['a', 'b', 'c'],
+	SHR: ['a', 'b', 'c'],
+	SAR: ['a', 'b', 'c'],
+	ROR: ['a', 'b', 'c'],
+	MUL: ['a', 'b', 'c'],
+	SEL: ['a', 'b', 'c'],
+	FLAGS: ['a', 'b', 'c'],
+	SETCC: ['a'],
+	CARRY: ['a'],
+	BRZ: ['a'],
+	BR: [],
+	JMP: ['b'],
+	RESOLVE: ['b'],
+	EXIT: [],
+	INS: ['a', 'b'],
+};
+const FP_PRIME = 0x100000001b3n;
+const FP_MASK = (1n << 64n) - 1n;
+
+// the in-loop successors of a block, taken arm first; 'out' for an edge that leaves the loop's dump
+export function fpEdges(b: Block): ('taken' | 'fall' | 'jump' | 'next')[] {
+	const names = b.ins.map((x) => opName(x.op));
+	if (names.some((n) => n === 'BR' || n === 'BRZ')) return ['taken', 'fall'];
+	if (names.at(-1) === 'JMP') return constJump(b) === undefined ? [] : ['jump'];
+	if (names.at(-1) === 'SYSCALL') return [];
+	return ['next'];
+}
+
+export function fpSucc(b: Block, idx: Map<bigint, number>): number[] {
+	const out: number[] = [];
+	for (const e of fpEdges(b)) {
+		const to = e === 'taken' ? b.target : e === 'jump' ? constJump(b)! : b.next;
+		const k = idx.get(to);
+		out.push(k ?? -1);
+	}
+	return out;
+}
+
+export interface Form {
+	text: string;
+	hash: bigint;
+	// canonical register index -> the guest register or temporary it names in this loop
+	regs: number[];
+}
+
+// the normal form of the loop whose blocks are `members` (indices into `blocks`), entered at `header`; null when an op is outside
+// REG_FIELDS or a register is an rsp or a temporary the loop cannot renumber
+export function normalForm(blocks: Block[], members: Set<number>, header: number, idx: Map<bigint, number>): Form | null {
+	const order: number[] = [];
+	const seen = new Set<number>();
+	const visit = (k: number) => {
+		if (seen.has(k) || !members.has(k)) return;
+		seen.add(k);
+		order.push(k);
+		for (const s of fpSucc(blocks[k]!, idx)) if (s >= 0) visit(s);
+	};
+	visit(header);
+	if (order.length !== members.size) return null;
+	const canon = new Map<number, number>();
+	const regs: number[] = [];
+	const reg = (r: number) => {
+		if (r === SP || r === KB_ZERO) return `=${r}`;
+		let c = canon.get(r);
+		if (c === undefined) {
+			c = regs.length;
+			canon.set(r, c);
+			regs.push(r);
+		}
+		return `r${c}`;
+	};
+	const group = new Map<number, number>();
+	const grp = (g: number) => {
+		let c = group.get(g);
+		if (c === undefined) group.set(g, (c = group.size));
+		return `g${c}`;
+	};
+	const pos = new Map(order.map((k, i) => [k, i]));
+	const lines: string[] = [];
+	// rsp displacements are frame slots: taken from the lowest one the loop uses
+	let minSp = 0n;
+	for (const k of order)
+		for (const x of blocks[k]!.ins)
+			if (['LD', 'LDS', 'ST'].includes(opName(x.op)) && x.b === SP && x.imm < minSp) minSp = x.imm;
+	for (const k of order) {
+		const b = blocks[k]!;
+		lines.push(`blk ${pos.get(k)} ${b.ins.length} ${fpSucc(b, idx).map((s) => (s >= 0 && pos.has(s) ? pos.get(s) : 'out')).join(' ')}`);
+		for (const x of b.ins) {
+			const name = opName(x.op);
+			const fields = name === 'EXIT' ? (x.imm & 0x100n ? ['a'] : []) : REG_FIELDS[name];
+			if (!fields) return null;
+			const f = { a: x.a, b: x.b, c: x.c };
+			const named: Record<string, string> = { a: '-', b: '-', c: '-' };
+			for (const k2 of fields) named[k2] = reg(f[k2 as 'a' | 'b' | 'c']);
+			if (name === 'LD' || name === 'LDS' || name === 'ST') named.c = grp(x.c);
+			if (name === 'RESOLVE') named.a = grp(x.a);
+			const mem = name === 'LD' || name === 'LDS' || name === 'ST' || name === 'RESOLVE';
+			// a pc offset (EXIT) or a block's own address is layout, not code: dropped
+			const imm =
+				name === 'EXIT' ? `${x.imm & 0xffffn}` : name === 'BR' || name === 'BRZ' ? `${x.imm}` : mem && x.b === SP ? `sp+${x.imm - minSp}` : `${x.imm}`;
+			lines.push(`${name} ${x.w} ${named.a} ${named.b} ${named.c} ${imm}`);
+		}
+	}
+	const text = lines.join('\n');
+	let h = 0xcbf29ce484222325n;
+	for (const byte of new TextEncoder().encode(text)) h = ((h ^ BigInt(byte)) * FP_PRIME) & FP_MASK;
+	return { text, hash: h, regs };
+}
+
+export interface KernelSig {
+	name: string;
+	hash: bigint;
+	// the role -> canonical register index the pinned build's loop gives it
+	roles: Record<string, number>;
+}
+export interface KernelMatch {
+	name: string;
+	header: bigint;
+	blocks: number;
+	// the role -> the guest register or temporary it names in the matched loop
+	roles: Record<string, number>;
+}
+// every loop of a dump whose normal form is one of sigs; a loop whose form is null (an op outside REG_FIELDS) matches nothing
+export function matchKernels(path: string, sigs: KernelSig[]): KernelMatch[] {
+	return matchKernelBlocks(parse(path), sigs);
+}
+// the pinned build's loops; the roles are canonical indices (the crc loop's are read off its form, see K20-1's results)
+export const pinnedKernels: KernelSig[] = [
+	{ name: 'sha256-compress', hash: 0x46d8a0a0b6e548ffn, roles: {} },
+	{ name: 'gzcrc', hash: 0xd02127a0e401376en, roles: { ptr: 1, crc: 6, tab: 8, end: 9 } }
+];
+export function matchKernelBlocks(blocks: Block[], sigs: KernelSig[]): KernelMatch[] {
+	const idx = new Map(blocks.map((b, i) => [b.pc, i]));
+	const succ = blocks.map((b) => fpSucc(b, idx).filter((s) => s >= 0));
+	const { loops } = findLoops(succ, blocks.map((b) => b.runs));
+	const out: KernelMatch[] = [];
+	for (const loop of loops) {
+		const form = normalForm(blocks, loop.blocks, loop.header, idx);
+		if (!form) continue;
+		const sig = sigs.find((s) => s.hash === form.hash);
+		if (!sig) continue;
+		const roles = Object.fromEntries(Object.entries(sig.roles).map(([role, c]) => [role, form.regs[c]!]));
+		out.push({ name: sig.name, header: blocks[loop.header]!.pc, blocks: loop.blocks.size, roles });
+	}
+	return out;
 }
 // #endregion

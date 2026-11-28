@@ -10,6 +10,7 @@ import {
 	hex,
 	imm64,
 	isTemp,
+	liftable,
 	liveInTemps,
 	opName,
 	parseRanges,
@@ -107,6 +108,21 @@ import { analyze, vecWrite, type Cls } from './slots.ts';
  * table as it is entered; a mapping that is gone, in pieces, or without the right has no bound, and every access of its sites
  * takes its cache. A site's fast path is `va - lo < lim`, where lim is 16 less than the mapping's size.
  *
+ * `--flatexit` (with `--flat`) drops the cache fallback at a table site: a miss leaves the region at that instruction, every
+ * register and flag stored as at a fault and no fault set, and the interpreter runs the instruction (run.c steps one block
+ * before it takes a lifted entry again). A wasm trap cannot do this: it unwinds with the locals gone, so the exit is explicit.
+ * `LIFT_MUTATE=flatplain` drops the compare (a table site always reads its mapping), `flatblock` leaves at the block's first
+ * pc, which repeats the block's earlier ops.
+ *
+ * `--clone[=<min runs>[:<max ops>]]` (x86-64 dumps) keeps the return of a fused call inside the region that made it. A block
+ * that pushes a return address (a constant stored through the stack pointer) which is a block of the dump outside the
+ * region leaves there when the callee returns, and the interpreter enters the region that owns the block: two entries a
+ * call. The blocks reachable from that address without following a call (up to <max ops> IR ops, 200 by default) are
+ * copied into the region, for each return address pushed by blocks that ran <min runs> times (1000 by default). A pc may
+ * then sit in two regions: the table lists the region that owns it first, the attach marks every copy and the owner runs
+ * on an entry. Without the flag the output is what it was. `LIFT_MUTATE=cloneskip` leaves the copies out of the attach
+ * (a copy never runs, so every return still leaves: exact, slower), `clonestate` drops the first op of every copy (unsound).
+ *
  * `--flags=live` (the default; `--flags=all` keeps every flag write) drops a flag write that a backward liveness over the region's blocks proves unread. Every exit, helper
  * call, syscall and fault point (a load or store, unless `--identity`) reads all five flags, except an exit whose target
  * block is in the dump and writes all five before it reads any. `--flags=none` is the same pass with the exits, helpers,
@@ -131,6 +147,8 @@ const opt = {
 	plainchk: flags.has('--plainchk'),
 	bindconst: flags.has('--bindconst'),
 	bindexit: flags.has('--bindexit'),
+	flatexit: flags.has('--flatexit'),
+	clone: [...flags].some((f) => f === '--clone' || f.startsWith('--clone=')),
 	bounds: [...flags].some((f) => f === '--bounds' || f.startsWith('--bounds=')),
 	two: flags.has('--bounds=two'),
 	loops: flags.has('--loop-guards'),
@@ -182,6 +200,7 @@ if ((opt.bindconst || opt.bindexit) && !bindFile) throw new Error('--bindconst a
 if (bindFile && (opt.identity || opt.plainchk)) throw new Error('--bind has no checked accesses under --identity or --plainchk');
 const flatFile = [...flags].find((f) => f.startsWith('--flat='))?.slice(7);
 if (flatFile && (bindFile || opt.identity || opt.plainchk)) throw new Error('--flat has no checked accesses under --identity or --plainchk, and replaces --bind');
+if (opt.flatexit && !flatFile) throw new Error('--flatexit needs --flat=<count file>');
 if (flatFile && !opt.epochs) throw new Error('--flat needs --epochs (the mapping table is made again when kb_epoch has moved)');
 // the mapping each checked site saw in a --classes run of the same lift (same flags, so the site ids agree); a site that saw
 // two mappings, or a store site whose mapping is not writable, is left to its cache. Under --flat a table entry is a mapping
@@ -281,7 +300,7 @@ const flatSync = flatFile && flat.length
 		]
 	: [];
 const lines: string[] = [...(opt.epochs ? ['#define AOT_EPOCHS 1'] : []), '#include <string.h>', '#include "aot.h"', '', ...flatTable, ...flatSync];
-const table: { pc: bigint; next: bigint; target: bigint; n: number; region: number; idx: number; name: string; pcs: string }[] = [];
+const table: { pc: bigint; next: bigint; target: bigint; n: number; region: number; idx: number; name: string; pcs: string; copy: boolean }[] = [];
 const regionNames: string[] = [];
 const regionSizes: number[] = [];
 const regionSlotted: boolean[] = [];
@@ -308,6 +327,70 @@ if (!oneForm && live.some((_, r) => formOf(r) !== undefined)) throw new Error('a
 const owner = new Map<string, number>();
 const ownerKey = (r: number, pc: bigint) => `${live[r]!.path} ${pc}`;
 picked.forEach((p, r) => p.chosen.forEach((b) => owner.has(ownerKey(r, b.pc)) || owner.set(ownerKey(r, b.pc), r)));
+
+// --clone: the return addresses a block pushes (a constant stored through the stack pointer), and the blocks of the dump
+// reachable from one without following a call (a call's callee returns to the address it pushed)
+const pushedReturns = (b: Block) => {
+	const out: bigint[] = [];
+	b.ins.forEach((x, i) => {
+		if (opName(x.op) !== 'MOVI') return;
+		for (const y of b.ins.slice(i + 1)) {
+			if (opName(y.op) === 'ST' && y.a === x.a && y.b === SP) return void out.push(BigInt.asUintN(64, x.imm));
+			if (rw(y).w.includes(x.a)) return;
+		}
+	});
+	return out;
+};
+const cloneTail = (byPc: Map<bigint, Block>, seed: bigint, have: Set<bigint>, most: number) => {
+	const tail: Block[] = [];
+	const seen = new Set<bigint>();
+	const stack = [seed];
+	let ops = 0;
+	while (stack.length) {
+		const pc = stack.pop()!;
+		const b = byPc.get(pc);
+		// a block with a syscall stays out: a region that holds one cannot be called directly by any other
+		if (seen.has(pc) || have.has(pc) || !b || !liftable(b) || b.ins.some((x) => opName(x.op) === 'SYSCALL')) continue;
+		seen.add(pc);
+		ops += b.ins.length;
+		if (ops > most) return [];
+		tail.push(b);
+		const back = pushedReturns(b);
+		const call = back.length ? constJump(b) : undefined;
+		for (const t of edgesOf(b)) if (t !== call) stack.push(t);
+		stack.push(...back);
+	}
+	return tail;
+};
+const cloneArg = [...flags].find((f) => f === '--clone' || f.startsWith('--clone='));
+const [cloneMin = 1000, cloneOps = 200] = (cloneArg?.slice(8) || '1000').split(':').map(Number);
+if (opt.clone && !(cloneMin >= 0 && cloneOps > 0)) throw new Error('--clone takes <min runs>[:<max ops>] (--clone=100000:200)');
+const cloned = picked.map(() => new Set<bigint>());
+const x86 = new Set(opt.clone ? [...new Set(live.map((s) => s.path))].filter((p) => /^arch 0$/m.test(readFileSync(p, 'utf8').slice(0, 64))) : []);
+const cloneStat = { tails: 0, blocks: 0, ops: 0 };
+if (opt.clone)
+	picked.forEach((p, r) => {
+		if (!x86.has(live[r]!.path)) return;
+		const byPc = new Map(p.all.map((b) => [b.pc, b]));
+		const have = new Set(p.chosen.map((b) => b.pc));
+		const weight = new Map<bigint, bigint>();
+		for (const b of p.chosen) for (const v of pushedReturns(b)) if (!have.has(v)) weight.set(v, (weight.get(v) ?? 0n) + b.runs);
+		for (const [v, runs] of [...weight].sort((x, y) => (y[1] > x[1] ? 1 : y[1] < x[1] ? -1 : 0))) {
+			if (Number(runs) < cloneMin) break;
+			const tail = cloneTail(byPc, v, have, cloneOps);
+			if (!tail.length) continue;
+			for (const b of tail) {
+				have.add(b.pc);
+				cloned[r]!.add(b.pc);
+				cloneStat.ops += b.ins.length;
+			}
+			p.chosen.push(...tail);
+			console.error(`--clone: region ${r} returns to 0x${v.toString(16)} ${runs} times, copied ${tail.length} blocks, ${tail.reduce((n, b) => n + b.ins.length, 0)} IR ops`);
+			cloneStat.tails++;
+			cloneStat.blocks += tail.length;
+		}
+	});
+if (opt.clone) console.error(`--clone: ${cloneStat.tails} tails, ${cloneStat.blocks} blocks, ${cloneStat.ops} IR ops copied into ${cloned.filter((c) => c.size).length} regions`);
 const noSyscall = picked.map((p) => p.chosen.every((b) => b.ins.every((x) => opName(x.op) !== 'SYSCALL')));
 const calleesOf = picked.map((p, r) => {
 	const out = new Map<bigint, number>();
@@ -315,22 +398,27 @@ const calleesOf = picked.map((p, r) => {
 		for (const b of p.chosen)
 			for (const t of edgesOf(b)) {
 				const to = owner.get(ownerKey(r, t));
-				if (to !== undefined && to !== r && noSyscall[to]) out.set(t, to);
+				if (to !== undefined && to !== r && noSyscall[to] && !cloned[r]!.has(t)) out.set(t, to);
 			}
 	return out;
 });
 const order: number[] = [];
 const visiting: number[] = picked.map(() => 0);
+const cut = { edges: 0, runs: 0n };
 const visit = (r: number) => {
 	visiting[r] = 1;
 	for (const [to, c] of [...calleesOf[r]!]) {
-		if (visiting[c] === 1) calleesOf[r]!.delete(to);
-		else if (visiting[c] === 0) visit(c);
+		if (visiting[c] === 1) {
+			calleesOf[r]!.delete(to);
+			cut.edges++;
+			for (const b of picked[r]!.chosen) if (edgesOf(b).includes(to)) cut.runs += b.runs;
+		} else if (visiting[c] === 0) visit(c);
 	}
 	visiting[r] = 2;
 	order.push(r);
 };
 picked.forEach((_, r) => visiting[r] || visit(r));
+if (opt.calls) console.error(`--calls: ${cut.edges} edges into another region left to the interpreter to break a cycle between regions, blocks that take them ran ${cut.runs} times`);
 const called = new Set([...calleesOf].flatMap((m) => [...m.values()]));
 // what a caller needs of a region it calls, once that region is emitted
 const info: { name: string; regList: number[]; index: Map<bigint, number>; slotted: boolean }[] = [];
@@ -612,12 +700,16 @@ order.forEach((region) => {
 			// --flat: sp is how many bytes an access may start in (16 less than the mapping), so one compare and no width
 			// LIFT_MUTATE=flatlow32 compares the low 32 bits of the distance alone, so an address 4 GiB above the mapping hits it
 			const dist = mutate === 'flatlow32' ? `(uint32_t) (va - ${t.lo})` : `va - ${t.lo}`;
-			return { ...t, in: (W: number) => (flatFile ? `${dist} < ${t.sp}` : `va - ${t.lo} <= ${t.sp} - ${W}`), hit: flatFile ? 'AOT_STAT(flat_hit, 1); ' : '' };
+			const inside = (W: number) => (mutate === 'flatplain' ? '1' : flatFile ? `${dist} < ${t.sp}` : `va - ${t.lo} <= ${t.sp} - ${W}`);
+			return { ...t, in: inside, hit: flatFile ? 'AOT_STAT(flat_hit, 1); ' : '' };
 		};
+		// --flatexit: a miss at a table site leaves at this instruction with no fault set; run.c steps the interpreter once
+		const restart = () => `{ AOT_STAT(flat_miss, 1); kb_aot_miss = 1; cpu->ipc = ${hex(ipc)}; pc = ${hex(mutate === 'flatblock' ? b.pc : ipc)}; goto out; }`;
 		// the checked copy of a load or store, closed by `close` on its last line
 		const loadChk = (site: number, W: number, D: string, v: string, close: string) => {
 			const f = flatOf(site);
 			const head = `\t  AOT_STAT(chk_acc, 1);${cls(site, 2, 0, 'va', W)}`;
+			if (f && opt.flatexit) return [`\t  AOT_STAT(chk_acc, 1);${cls(site, 5, 0, 'va', W)}`, `\t  if (__builtin_expect(${f.in(W)}, 1)) { ${f.hit}memcpy(&v, ${f.h} + (va - ${f.lo}), ${W}); } else ${restart()}`, `\t  ${D} = ${v}; ${close}`];
 			if (f && opt.bindexit) return [head, `\t  if (__builtin_expect(${f.in(W)}, 1)) memcpy(&v, ${f.h} + (va - ${f.lo}), ${W}); else ${fault()}`, `\t  ${D} = ${v}; ${close}`];
 			return [
 				head,
@@ -635,6 +727,7 @@ order.forEach((region) => {
 		const storeChk = (site: number, W: number, close: string) => {
 			const f = flatOf(site);
 			const head = `\t  AOT_STAT(chk_acc, 1);${cls(site, 2, 1, 'va', W)}`;
+			if (f && opt.flatexit) return [`\t  AOT_STAT(chk_acc, 1);${cls(site, 5, 1, 'va', W)}`, `\t  if (__builtin_expect(${f.in(W)}, 1)) { ${f.hit}memcpy(${f.h} + (va - ${f.lo}), &v, ${W}); } else ${restart()} ${close}`];
 			if (f && opt.bindexit) return [head, `\t  if (__builtin_expect(${f.in(W)}, 1)) memcpy(${f.h} + (va - ${f.lo}), &v, ${W}); else ${fault()} ${close}`];
 			const miss = `if (__builtin_expect(AOT_SLOW(q, gen, va, ${W}), 0)) { kb_store_ic(cpu, q, va, v, ${W}); if (cpu->fault) ${fault()} }`;
 			return [
@@ -947,6 +1040,7 @@ order.forEach((region) => {
 			body.push(...after);
 		};
 		b.ins.forEach((x, i) => {
+			if (mutate === 'clonestate' && i === 0 && cloned[region]!.has(b.pc)) return;
 			const from = body.length;
 			op(x, i);
 			if (opt.lines) marks.push({ from, to: body.length, name: opName(x.op), pc: Number(ipcNow & 0x7fffffffn) });
@@ -1048,7 +1142,7 @@ order.forEach((region) => {
 		for (const x of b.ins) lines.push(`\t{${x.op}, ${x.w}, ${x.a}, ${x.b}, ${x.c}, (int64_t) ${hex(x.imm)}},`);
 		lines.push('};');
 		if (b.pcs) lines.push(`static const uint32_t ${R}_p${j}[] = {${b.pcs.map((v) => `${v >>> 0}u`).join(', ')}};`);
-		table.push({ pc: b.pc, next: b.next, target: b.target, n: b.ins.length, region, idx: j, name: `${R}_i${j}`, pcs: b.pcs ? `${R}_p${j}` : 'NULL' });
+		if (!(mutate === 'cloneskip' && cloned[region]!.has(b.pc))) table.push({ pc: b.pc, next: b.next, target: b.target, n: b.ins.length, region, idx: j, name: `${R}_i${j}`, pcs: b.pcs ? `${R}_p${j}` : 'NULL', copy: cloned[region]!.has(b.pc) });
 	});
 	lines.push(`static unsigned char ${R}_ok[${chosen.length}];`, `static struct kb_block* ${R}_blk[${chosen.length}];`);
 	if (opt.windows) lines.push(`static struct kb_ic ${R}_win[${Math.max(1, windowCount)}];`);
@@ -1162,7 +1256,8 @@ order.forEach((region) => {
 	console.error(`${R}: ${regList.length} region registers, ${twins.size} blocks with windows, ${windowCount} windows`);
 });
 
-table.sort((a, b) => (a.pc < b.pc ? -1 : a.pc > b.pc ? 1 : 0));
+// a pc in two regions lists the region that owns it first (a copy last), the one an entry runs
+table.sort((a, b) => (a.pc < b.pc ? -1 : a.pc > b.pc ? 1 : Number(a.copy) - Number(b.copy)));
 lines.push(
 	'static const struct aot_entry aot_table[] = {',
 	...table.map((e) => `\t{${hex(e.pc)}, ${hex(e.next)}, ${hex(e.target)}, ${e.n}, ${e.region}, ${e.idx}, ${e.name}, ${e.pcs}},`),
@@ -1202,14 +1297,16 @@ lines.push(
 	'\t\tif (e->pcs && b->pcs && memcmp(e->pcs, b->pcs, (size_t) e->n * sizeof *e->pcs)) continue;',
 	'\t\taot_ok[e->region][e->idx] = 1;',
 	'\t\taot_blk[e->region][e->idx] = b;',
-	oneForm
-		? '\t\tb->aot = aot_run[e->region];'
-		: opt.slots
-		? '\t\tb->aot = aot_regs() == 2 ? aot_runs[e->region] : aot_regs() ? aot_runp[e->region] : aot_run[e->region];'
-		: opt.regs
-			? '\t\tb->aot = aot_regs() ? aot_runp[e->region] : aot_run[e->region];'
-			: '\t\tb->aot = aot_run[e->region];',
-	'\t\treturn;',
+	`\t\t${cloneStat.tails ? 'if (!b->aot) ' : ''}${
+		oneForm
+			? 'b->aot = aot_run[e->region];'
+			: opt.slots
+			? 'b->aot = aot_regs() == 2 ? aot_runs[e->region] : aot_regs() ? aot_runp[e->region] : aot_run[e->region];'
+			: opt.regs
+				? 'b->aot = aot_regs() ? aot_runp[e->region] : aot_run[e->region];'
+				: 'b->aot = aot_run[e->region];'
+	}`,
+	...(cloneStat.tails ? [] : ['\t\treturn;']),
 	'\t}',
 	'}'
 );

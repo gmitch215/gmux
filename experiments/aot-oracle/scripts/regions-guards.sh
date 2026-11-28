@@ -26,7 +26,9 @@
 # FLAT=1 (with LIFT_FLAGS="--epochs ..." and CC_EXTRA="-DKB_EPOCH=1 -DKB_FLAT=1048576") lifts each guest twice: with --classes, to count
 # its checked sites in each of the three regs forms (x86-flat.c runs `warm` for that, its loops on an unchanged buffer), then
 # with --flat=<those counts>; x86-flat.c must take the table's fast path at least 1000 times. LIFT_MUTATE=flatrights, flatlow32 or
-# noflatsync must fail x86-flat.c under it (GUEST=flat runs that guest alone)
+# noflatsync must fail x86-flat.c under it (GUEST=flat runs that guest alone). FLAT_FLAGS adds lift.ts flags to the --flat lift only
+# (--flatexit; flatplain and flatblock must fail x86-flat.c under it). SITE_MIN (default 1000) is the fewest accesses a site needs in
+# the census to be listed: 1 binds every site a short guest (faults, commit) touches, so its misses and faults take the exit
 # usage: [LLVM=<bin>] [KATYBUG_DIR=<sources>] [EXPECT_FAIL=1] [FLAT=1] [LIFT_FLAGS=..] [CC_EXTRA=..] regions-guards.sh <out dir>
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -68,11 +70,11 @@ check() {
 		$cc ${CC_EXTRA:-} -DKB_AOT -DKB_COUNT -DAOT_CLASS -I"$K" -I"$here/../src" -o "$out/aotc-$g" "$K"/*.c "$out/aotc-$g.c" -lm
 		: > "$out/$g.census"
 		for regs in 0 1 2; do
-			KATYBUG_REGS=$regs KATYBUG_COUNT="$out/$g.census" "$out/aotc-$g" "$out/$g" $warm > /dev/null 2>&1 || true
+			KATYBUG_REGS=$regs KATYBUG_SITE_MIN="${SITE_MIN:-1000}" KATYBUG_COUNT="$out/$g.census" "$out/aotc-$g" "$out/$g" $warm > /dev/null 2>&1 || true
 		done
 		flat=(--flat="$out/$g.census")
 	fi
-	"$node" --no-warnings --experimental-strip-types "$here/lift.ts" --temps --windows --regs --slots ${LIFT_FLAGS:-} ${flat[@]+"${flat[@]}"} ${ranges[@]+"${ranges[@]}"} "$out/aot-$g.c" "$cover" "$big" 2> "$out/aot-$g.log"
+	"$node" --no-warnings --experimental-strip-types "$here/lift.ts" --temps --windows --regs --slots ${LIFT_FLAGS:-} ${flat[@]+"${flat[@]}" ${FLAT_FLAGS:-}} ${ranges[@]+"${ranges[@]}"} "$out/aot-$g.c" "$cover" "$big" 2> "$out/aot-$g.log"
 	$cc ${CC_EXTRA:-} -DKB_AOT -DKB_COUNT -I"$K" -I"$here/../src" -o "$out/aot-$g" "$K"/*.c "$out/aot-$g.c" -lm
 	for regs in 0 1 2; do
 		rc=0
@@ -116,6 +118,10 @@ check epochs epochs.c "$epochs" "" "-mno-sse -mno-mmx" 1
 check rights rights.c "$(grep -v '^smc-self ' "$T/rights-x86.expected")" "" "-mno-sse -mno-mmx -DNO_SELF" 1
 check loops x86-loops.c "$(cat "$T/x86-loops.expected")" "" "-mno-sse -mno-mmx -mno-red-zone" 1
 check flat x86-flat.c "$(cat "$T/x86-flat.expected")" "" "-mno-sse -mno-mmx -mno-red-zone" 1 warm 1000
+if [ -n "${FLAT:-}" ]; then
+	check faults x86-faults.c "$(cat "$T/x86-faults.expected")" "" "-mno-sse -mno-mmx" 1
+	check commit x86-commit.c "$(cat "$T/x86-commit.expected")" "" "-mno-sse -mno-mmx -mno-red-zone" 1
+fi
 check pcs x86-pcs.c "pcs 2 0 2 0" "" "-mno-sse -mno-mmx -mno-red-zone" 1
 check cache x86-cache.c "cache ok" "" "-mno-sse -mno-mmx -mno-red-zone" 1 "" 0 0.999 1
 export KATYBUG_FORK=exec

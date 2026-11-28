@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # one more lifted-region arm for a workload, next to region.sh's: the ranges (fn and fnc as region.sh wrote
 # them, rank:N for function N with the callees that run 1% of ops, - for the dump's own cover), the cover
-# (share of executed ops, with no ranges) and lift.ts's flags. rank:"0 1 2" lifts those functions together, split:"0 1 2" each as its own region (--calls --noinline). Builds it natively, checks stdout against the
+# (share of executed ops, with no ranges) and lift.ts's flags. rank:"0 1 2" lifts those functions together, split:"0 1 2" each as its own region (--calls --noinline),
+# top:N the N functions with the most self ops, each as its own region (--calls --noinline, region.sh's nioN). Builds it natively, checks stdout against the
 # binary's in each form it can run, and prints region.sh's columns plus regs.sh's counters per 1,000 guest
 # instructions, one csv row per form. Reuses the dumps in the out dir and makes them when they are not there.
 # CLANG_TIMEOUT (seconds, 600) per clang run; past it at -O2 the arm is built at -O1 (same limit) and the row says so.
@@ -39,6 +40,11 @@ case $ranges in
 	- ) range=() ;;
 	split:*)
 		for n in ${ranges#split:}; do specs+=("$hot@$(fn --emit="$n" "$fine")"); done
+		range=(--calls --noinline)
+		;;
+	top:*)
+		mapfile -t topn < <(fn --emit-top="${ranges#top:}" "$fine")
+		for r in "${topn[@]}"; do specs+=("$hot@$r"); done
 		range=(--calls --noinline)
 		;;
 	fn) range=(--ranges="$(fn --emit=0 "$fine")") ;;

@@ -832,6 +832,48 @@ describe('lift --flags and --identity', () => {
 		expect(flat(census('ok.count', 63, 3), { LIFT_MUTATE: 'flatlow32' }).c).toContain(
 			'(uint32_t) (va - flo0) < fsp0'
 		);
+		// --flatexit: a table site that misses leaves at its own instruction with no fault set, and has no cache
+		const at = into(
+			[
+				['ADD', 0, 1, 1, 2],
+				['PC', 0x1004],
+				['LD', 0, 3, 1],
+				['ST', 0, 3, 1]
+			],
+			[['JMP', 0]]
+		);
+		const exit = (env: Record<string, string> = {}) =>
+			build(
+				at,
+				'0x1000-0x2000',
+				['--epochs', `--flat=${census('ok.count', 63, 3)}`, '--flatexit'],
+				env
+			);
+		const leaves = exit().c;
+		expect(exit().stderr).toContain('--flat: 2 checked sites in 2 mappings');
+		expect(leaves).toContain(
+			'else { AOT_STAT(flat_miss, 1); kb_aot_miss = 1; cpu->ipc = 0x1004ull; pc = 0x1004ull; goto out; }'
+		);
+		expect(leaves).toContain('va - flo0 < fsp0');
+		expect(leaves).toContain('va - flo1 < fsp1');
+		expect(leaves).not.toMatch(/kb_load_ic|kb_store_ic|AOT_SLOW/);
+		expect(leaves).not.toContain('cpu->fault = ');
+		expect(exit({ LIFT_MUTATE: 'flatblock' }).c).toContain(
+			'cpu->ipc = 0x1004ull; pc = 0x1000ull;'
+		);
+		expect(exit({ LIFT_MUTATE: 'flatplain' }).c).not.toContain('va - flo0 < fsp0');
+		expect(exit({ LIFT_MUTATE: 'flatplain' }).c).toContain('__builtin_expect(1, 1)');
+		expect(
+			build(at, '0x1000-0x2000', [
+				'--epochs',
+				`--flat=${census('ok.count', 63, 3)}`,
+				'--classes',
+				'--flatexit'
+			]).c
+		).toMatch(/AOT_CLS\(\d+, 5, 0, va, 8\);/);
+		const noflat = build(at, '0x1000-0x2000', ['--flatexit']);
+		expect(noflat.status).not.toBe(0);
+		expect(noflat.stderr).toContain('--flatexit needs --flat');
 		const bad = build(blocks, '0x1000-0x2000', [`--flat=${census('ok.count', 63, 3)}`]);
 		expect(bad.status).not.toBe(0);
 		expect(bad.stderr).toContain('--flat needs --epochs');
@@ -957,6 +999,128 @@ describe('lift tables', () => {
 		);
 		expect(c).toContain('pc = r2p_go(cpu, 0x2000ull, &io);');
 		expect(c).not.toContain('r0p_go(cpu, 0x2000ull');
+	});
+});
+
+describe('lift --clone', () => {
+	// A (0x1000) pushes the return address 0x3000 and calls B (0x2000), which returns through a register; C (0x3000) is where
+	// the call comes back to, in a region of its own
+	const dumpOf = (arch: number, end = 'JMP') =>
+		[
+			`arch ${arch}`,
+			'block 1000 1010 2000 4 100000',
+			`${op.MOVI} 8 37 0 0 0x3000`,
+			`${op.ST} 8 37 4 0 0`,
+			`${op.MOVI} 8 38 0 0 0x2000`,
+			`${op.JMP} 8 0 38 0 0`,
+			'block 2000 2001 0 2 100000',
+			`${op.ADD} 8 3 3 4 0`,
+			`${op.JMP} 8 0 5 0 0`,
+			'block 3000 3004 0 2 100000',
+			`${op.ADD} 8 3 3 4 0`,
+			`${op[end]} 8 0 ${end === 'JMP' ? 5 : 0} 0 0`,
+			''
+		].join('\n');
+	const lift = (flags: string[], env: Record<string, string> = {}, arch = 0, end = 'JMP') => {
+		const dir = mkdtempSync(join(tmpdir(), 'lift-'));
+		const hot = join(dir, 'd.hot');
+		writeFileSync(hot, dumpOf(arch, end));
+		const out = join(dir, 'out.c');
+		const r = spawnSync(
+			process.execPath,
+			[
+				'--no-warnings',
+				'--experimental-strip-types',
+				'experiments/aot-oracle/scripts/lift.ts',
+				'--temps',
+				'--windows',
+				'--regs',
+				'--calls',
+				'--noinline',
+				...flags,
+				out,
+				'1',
+				`${hot}@0x1000-0x1010`,
+				`${hot}@0x2000-0x2001`,
+				`${hot}@0x3000-0x3004`
+			],
+			{ env: { ...process.env, ...env }, encoding: 'utf8' }
+		);
+		expect(r.status).toBe(0);
+		return { c: readFileSync(out, 'utf8'), stderr: r.stderr };
+	};
+	const rows = (c: string) => c.split('\n').filter((l) => l.startsWith('\t{0x3000ull,'));
+	const adds = (c: string) => c.split('g3 = g3 + g4;').length - 1;
+
+	it('leaves the return of the call for the interpreter without it', () => {
+		const { c, stderr } = lift([]);
+		expect(stderr).not.toContain('--clone');
+		expect(rows(c)).toHaveLength(1);
+		expect(c).not.toContain('pc == 0x3000ull');
+		expect(c).toContain('\t\treturn;');
+		expect(c).not.toContain('if (!b->aot)');
+	});
+
+	it('copies the block the call returns to, and continues there when the callee returns', () => {
+		const { c, stderr } = lift(['--clone']);
+		expect(stderr).toContain(
+			'--clone: region 0 returns to 0x3000 100000 times, copied 1 blocks, 2 IR ops'
+		);
+		expect(stderr).toContain('--clone: 1 tails, 1 blocks, 2 IR ops copied into 1 regions');
+		expect(c).toMatch(/if \(pc == 0x3000ull && AOT_CONTINUE\(r0_ok\[1\], 0\)\) goto B1;/);
+	});
+
+	it('lists the region that owns the pc first and attaches every copy, the owner running the entry', () => {
+		const { c } = lift(['--clone']);
+		const r = rows(c);
+		expect(r).toHaveLength(2);
+		expect(r[0]).toContain('2, 2, 0, r2_i0');
+		expect(r[1]).toContain('2, 0, 1, r0_i1');
+		expect(c).toContain(
+			'\t\tif (!b->aot) b->aot = aot_regs() ? aot_runp[e->region] : aot_run[e->region];'
+		);
+		const attach = c.slice(c.indexOf('void kb_aot_attach'));
+		expect(attach).not.toContain('return;');
+	});
+
+	it('takes the minimum number of runs and the most IR ops it is given', () => {
+		expect(lift(['--clone=100001']).stderr).toContain('--clone: 0 tails');
+		expect(lift(['--clone=100000']).stderr).toContain('--clone: 1 tails');
+		expect(lift(['--clone=1:1']).stderr).toContain('--clone: 0 tails');
+		expect(lift(['--clone=1:2']).stderr).toContain('--clone: 1 tails');
+	});
+
+	it('leaves the output as it was when nothing is copied', () => {
+		expect(lift(['--clone=100001']).c).toBe(lift([]).c);
+		expect(lift(['--clone'], {}, 1).c).toBe(lift([], {}, 1).c);
+	});
+
+	it('does not copy for a dump that is not x86-64', () => {
+		const { c, stderr } = lift(['--clone'], {}, 1);
+		expect(stderr).toContain('--clone: 0 tails');
+		expect(rows(c)).toHaveLength(1);
+	});
+
+	it('does not copy a block with a syscall, which would make the region that holds it uncallable', () => {
+		const { c, stderr } = lift(['--clone'], {}, 0, 'SYSCALL');
+		expect(stderr).toContain('--clone: 0 tails');
+		expect(rows(c)).toHaveLength(1);
+	});
+
+	it('does not count a copy as a call into its owner', () => {
+		const { c } = lift(['--clone']);
+		expect(c).not.toContain('r2p_go(cpu, 0x3000ull');
+		expect(c).not.toContain('K0_3000');
+	});
+
+	it('is unsound or slower on purpose under the mutants', () => {
+		const base = lift(['--clone']).c;
+		const skip = lift(['--clone'], { LIFT_MUTATE: 'cloneskip' }).c;
+		expect(rows(skip)).toHaveLength(1);
+		expect(adds(skip)).toBe(adds(base));
+		const state = lift(['--clone'], { LIFT_MUTATE: 'clonestate' }).c;
+		expect(rows(state)).toHaveLength(2);
+		expect(adds(state)).toBe(adds(base) - 2);
 	});
 });
 
