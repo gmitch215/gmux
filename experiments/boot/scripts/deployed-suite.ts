@@ -1,8 +1,20 @@
 // tests/c probes and libc-test's thread suite on a deployed Free machine, one machine each
+import { readFileSync } from 'node:fs';
 const B = process.env.WORKER_URL;
 if (!B) throw new Error('set WORKER_URL to the deployed worker, e.g. https://<name>.<subdomain>.workers.dev');
 const taskCount = Number(process.env.TASKS ?? 96);
 const passes = (n) => (o) => (o.match(/^PASS /gm) ?? []).length === n && !/^FAIL /m.test(o);
+// tests/c/run.ts's mmleakCheck: rounds 300 to 1,000 against the control's bounds
+const mmleakOk = (o) => {
+	const rows = [...o.matchAll(/SAMPLE (\d+) memfree (-?\d+) percpu (-?\d+) buddy (-?\d+) mm (-?\d+) vma (-?\d+)/g)].map((m) =>
+		m.slice(1).map(Number)
+	);
+	if (rows.length < 10) return false;
+	const [first, last] = [rows[2], rows.at(-1)];
+	const drift = (i) => last[i] - first[i];
+	return -drift(1) <= 128 && drift(2) <= 64 && -drift(3) <= 128 && drift(4) <= 162 && drift(5) <= 162;
+};
+const flatLines = readFileSync(new URL('../../../tests/c/katybug/x86-flat.expected', import.meta.url), 'utf8').split('\n').filter(Boolean);
 const probes = [
 	['isolation', 'isolation', (o) => o.includes('TRUST kernel-address write accepted') && passes(169)(o)],
 	['vf', 'vf', (o) => o.includes('second exited 7') && o.includes('third exited 9')],
@@ -121,12 +133,15 @@ const probes = [
 			'case $c in ksoftirqd/*) n=$((n+1)); chrt -p ${d#/proc/} | grep -q SCHED_FIFO && f=$((f+1));; esac; done; ' +
 			'[ $n -gt 0 ] && [ $f -eq $n ] && echo "PASS all $n ksoftirqd threads are SCHED_FIFO" || echo "FAIL $f of $n ksoftirqd threads are SCHED_FIFO"',
 		passes(1)
-	]
+	],
+	['zerodata', 'zerodata', (o) => o.includes('40 cycles, 0 failed to run, 0 unreadable') && passes(7)(o)],
+	['mmleak', 'mmleak', (o) => o.includes('SAMPLE 1000 ') && passes(2)(o) && mmleakOk(o)],
+	['flat', '/bin/flat-x86', (o) => flatLines.every((l) => o.includes(l))]
 ];
 // fork needs resumable frames; PROT_NONE mappings take real memory without an MMU
 const blocked = new Set(['ipc_sem', 'pthread_atfork-errno-clobber', 'pthread_exit-dtor', 'pthread_create-oom']);
 // the amd64 userland needs more guest pages than the default
-const pages = { userland: 2400, taskcap: 800, ...(process.env.PAGES ? { tasks: Number(process.env.PAGES) } : {}) };
+const pages = { userland: 2400, taskcap: 800, mmleak: 800, ...(process.env.PAGES ? { tasks: Number(process.env.PAGES) } : {}) };
 const libcTests = (process.env.LIBC_TESTS ?? '').split(' ').filter(Boolean);
 // ONLY="posix dl" runs just those
 const only = (process.env.ONLY ?? '').split(' ').filter(Boolean);

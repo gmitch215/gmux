@@ -11,17 +11,20 @@ import program8 from '../vendor/programs/gens.wasm';
 import program9 from '../vendor/programs/isolation.wasm';
 import program10 from '../vendor/programs/maps.wasm';
 import program11 from '../vendor/programs/mmleak.wasm';
-import program12 from '../vendor/programs/posix.wasm';
-import program13 from '../vendor/programs/sendfile.wasm';
-import program14 from '../vendor/programs/sig.wasm';
-import program15 from '../vendor/programs/spin.wasm';
-import program16 from '../vendor/programs/stack.wasm';
-import program17 from '../vendor/programs/thr.wasm';
-import program18 from '../vendor/programs/time.wasm';
-import program19 from '../vendor/programs/vf.wasm';
-import program20 from '../vendor/programs/zerodata.wasm';
-import program21 from '../vendor/programs/libcallback.so.wasm';
-import program22 from '../vendor/programs/libz.so.wasm';
+import program12 from '../vendor/programs/negative.wasm';
+import program13 from '../vendor/programs/outbound.wasm';
+import program14 from '../vendor/programs/posix.wasm';
+import program15 from '../vendor/programs/sendfile.wasm';
+import program16 from '../vendor/programs/sig.wasm';
+import program17 from '../vendor/programs/sjlj.wasm';
+import program18 from '../vendor/programs/spin.wasm';
+import program19 from '../vendor/programs/stack.wasm';
+import program20 from '../vendor/programs/thr.wasm';
+import program21 from '../vendor/programs/time.wasm';
+import program22 from '../vendor/programs/vf.wasm';
+import program23 from '../vendor/programs/zerodata.wasm';
+import program24 from '../vendor/programs/libcallback.so.wasm';
+import program25 from '../vendor/programs/libz.so.wasm';
 import katybug from '../vendor/programs/katybug.build.wasm';
 import guarded0 from '../vendor/programs/abi-old.guard.wasm';
 import guarded1 from '../vendor/programs/abi.guard.wasm';
@@ -35,16 +38,19 @@ import guarded8 from '../vendor/programs/gens.guard.wasm';
 import guarded9 from '../vendor/programs/isolation.guard.wasm';
 import guarded10 from '../vendor/programs/maps.guard.wasm';
 import guarded11 from '../vendor/programs/mmleak.guard.wasm';
-import guarded12 from '../vendor/programs/posix.guard.wasm';
-import guarded13 from '../vendor/programs/sendfile.guard.wasm';
-import guarded14 from '../vendor/programs/sig.guard.wasm';
-import guarded15 from '../vendor/programs/spin.guard.wasm';
-import guarded16 from '../vendor/programs/stack.guard.wasm';
-import guarded17 from '../vendor/programs/thr.guard.wasm';
-import guarded18 from '../vendor/programs/time.guard.wasm';
-import guarded19 from '../vendor/programs/vf.guard.wasm';
-import guarded20 from '../vendor/programs/zerodata.guard.wasm';
-export const BUSYBOX_SHA256 = '10bae2df4fef8447780635cc1278d8af65601a71775892c625ff548a68b30ec9';
+import guarded12 from '../vendor/programs/negative.guard.wasm';
+import guarded13 from '../vendor/programs/outbound.guard.wasm';
+import guarded14 from '../vendor/programs/posix.guard.wasm';
+import guarded15 from '../vendor/programs/sendfile.guard.wasm';
+import guarded16 from '../vendor/programs/sig.guard.wasm';
+import guarded17 from '../vendor/programs/sjlj.guard.wasm';
+import guarded18 from '../vendor/programs/spin.guard.wasm';
+import guarded19 from '../vendor/programs/stack.guard.wasm';
+import guarded20 from '../vendor/programs/thr.guard.wasm';
+import guarded21 from '../vendor/programs/time.guard.wasm';
+import guarded22 from '../vendor/programs/vf.guard.wasm';
+import guarded23 from '../vendor/programs/zerodata.guard.wasm';
+export const BUSYBOX_SHA256 = '8aa6c1b4c410c486dd7ca0f242c6873153debb2f3ab00560be5efddebed905e5';
 export const PROGRAMS: [string, WebAssembly.Module][] = [
 	['ee6f4c2817b36625e19934ee8bacd21a8c653952d850907c5e9ef81659a012da', program0],
 	['db899ee086c9e69b6939049cb3970e885ac41fe7e9144889da61a0b413292a17', program1],
@@ -58,18 +64,21 @@ export const PROGRAMS: [string, WebAssembly.Module][] = [
 	['035f4bf66d56599d85389a6477cb446c9dc8deda0006cf00d9a110a4bf551f98', program9],
 	['2b3f2fb601736e6db3c66678c03ce69622fab884f2d7ef1585314676858a9399', program10],
 	['00f425d49918ca28bd8d75ec7449fb3f51652ab129e92c1e9d3416d812e66fc1', program11],
-	['b209aa08e4d4e640afc5f64e6c005ca69f3ef24f06cc834aa1f6cca6e826e47d', program12],
-	['7b4e40b260d4788642583b574e61905684c76e3104aeec2c65496a52a8abea55', program13],
-	['1292d9140bcbda1994496b6531a55f715df8d79621e13bd38cbebebf46e368b0', program14],
-	['689738469318734b28208a3921debffb126a90967dbf2702b616570c9ba83e63', program15],
-	['9d752e2e48e414477266b11ff082667492737850e8cad51ad091ae2d55876482', program16],
-	['6a6a8b5fbe4f96cb8e5f5fc71e860a35ed41c8dc54cfdd1b64ff1e9c9151bea5', program17],
-	['19f7b56f40e961bcc2fae7c41af4a5362aa04394dd3ae57737c13518e8d057fb', program18],
-	['c4cd091d72ad4c1da645dd145012fbddbdda3a90a9fcad6f6ee335030493f84e', program19],
-	['3927e9d0f92c71d868760a0ad957b9fca6f9cb65cc990064ff0e9303fcab5a0b', program20],
-	['4dda0b934734a3b0c2106687adb00a7a438e07bb422e65ec4538005c38c83b15', program21],
-	['2e32baa636fb6b3125d8bacb8ea887d97222d3cfe85aeb8ede499efe93d3f0e6', program22],
-	['1b4a5473f67b84e4d73dffb035e12ced1fffde0d0a2b5c2a90cbc1c14cbef071', katybug],
+	['8abd32333f1b668f429d0bce8c4592040e81c048969092c3b4bcaf93454a8381', program12],
+	['8a9fe97153d197d91af2753bf9888bc6d8d833046e7f66319ab42492b8699f7c', program13],
+	['2f930fab7ad3aa4c9c6a98cd16c675936b79e963a1ce76baaf2ed4c4968f9af4', program14],
+	['7b4e40b260d4788642583b574e61905684c76e3104aeec2c65496a52a8abea55', program15],
+	['1292d9140bcbda1994496b6531a55f715df8d79621e13bd38cbebebf46e368b0', program16],
+	['5ba5693fc06d8a5693c31b56afdf19d2a2dcf260b199122d8d8d61b75725df5c', program17],
+	['689738469318734b28208a3921debffb126a90967dbf2702b616570c9ba83e63', program18],
+	['9d752e2e48e414477266b11ff082667492737850e8cad51ad091ae2d55876482', program19],
+	['6a6a8b5fbe4f96cb8e5f5fc71e860a35ed41c8dc54cfdd1b64ff1e9c9151bea5', program20],
+	['19f7b56f40e961bcc2fae7c41af4a5362aa04394dd3ae57737c13518e8d057fb', program21],
+	['c4cd091d72ad4c1da645dd145012fbddbdda3a90a9fcad6f6ee335030493f84e', program22],
+	['3927e9d0f92c71d868760a0ad957b9fca6f9cb65cc990064ff0e9303fcab5a0b', program23],
+	['4dda0b934734a3b0c2106687adb00a7a438e07bb422e65ec4538005c38c83b15', program24],
+	['2e32baa636fb6b3125d8bacb8ea887d97222d3cfe85aeb8ede499efe93d3f0e6', program25],
+	['dec783e21ac248c9c5093b6a3ea5f520a4b21ce9a8ba6b0e21cea480183faff5', katybug],
 ];
 export const GUARDED: [string, WebAssembly.Module][] = [
 	['ee6f4c2817b36625e19934ee8bacd21a8c653952d850907c5e9ef81659a012da', guarded0],
@@ -84,13 +93,16 @@ export const GUARDED: [string, WebAssembly.Module][] = [
 	['035f4bf66d56599d85389a6477cb446c9dc8deda0006cf00d9a110a4bf551f98', guarded9],
 	['2b3f2fb601736e6db3c66678c03ce69622fab884f2d7ef1585314676858a9399', guarded10],
 	['00f425d49918ca28bd8d75ec7449fb3f51652ab129e92c1e9d3416d812e66fc1', guarded11],
-	['b209aa08e4d4e640afc5f64e6c005ca69f3ef24f06cc834aa1f6cca6e826e47d', guarded12],
-	['7b4e40b260d4788642583b574e61905684c76e3104aeec2c65496a52a8abea55', guarded13],
-	['1292d9140bcbda1994496b6531a55f715df8d79621e13bd38cbebebf46e368b0', guarded14],
-	['689738469318734b28208a3921debffb126a90967dbf2702b616570c9ba83e63', guarded15],
-	['9d752e2e48e414477266b11ff082667492737850e8cad51ad091ae2d55876482', guarded16],
-	['6a6a8b5fbe4f96cb8e5f5fc71e860a35ed41c8dc54cfdd1b64ff1e9c9151bea5', guarded17],
-	['19f7b56f40e961bcc2fae7c41af4a5362aa04394dd3ae57737c13518e8d057fb', guarded18],
-	['c4cd091d72ad4c1da645dd145012fbddbdda3a90a9fcad6f6ee335030493f84e', guarded19],
-	['3927e9d0f92c71d868760a0ad957b9fca6f9cb65cc990064ff0e9303fcab5a0b', guarded20],
+	['8abd32333f1b668f429d0bce8c4592040e81c048969092c3b4bcaf93454a8381', guarded12],
+	['8a9fe97153d197d91af2753bf9888bc6d8d833046e7f66319ab42492b8699f7c', guarded13],
+	['2f930fab7ad3aa4c9c6a98cd16c675936b79e963a1ce76baaf2ed4c4968f9af4', guarded14],
+	['7b4e40b260d4788642583b574e61905684c76e3104aeec2c65496a52a8abea55', guarded15],
+	['1292d9140bcbda1994496b6531a55f715df8d79621e13bd38cbebebf46e368b0', guarded16],
+	['5ba5693fc06d8a5693c31b56afdf19d2a2dcf260b199122d8d8d61b75725df5c', guarded17],
+	['689738469318734b28208a3921debffb126a90967dbf2702b616570c9ba83e63', guarded18],
+	['9d752e2e48e414477266b11ff082667492737850e8cad51ad091ae2d55876482', guarded19],
+	['6a6a8b5fbe4f96cb8e5f5fc71e860a35ed41c8dc54cfdd1b64ff1e9c9151bea5', guarded20],
+	['19f7b56f40e961bcc2fae7c41af4a5362aa04394dd3ae57737c13518e8d057fb', guarded21],
+	['c4cd091d72ad4c1da645dd145012fbddbdda3a90a9fcad6f6ee335030493f84e', guarded22],
+	['3927e9d0f92c71d868760a0ad957b9fca6f9cb65cc990064ff0e9303fcab5a0b', guarded23],
 ];
