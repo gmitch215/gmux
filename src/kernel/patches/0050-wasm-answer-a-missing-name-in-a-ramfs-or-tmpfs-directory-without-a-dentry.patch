@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 27 Nov 2026 10:36:56 +0000
+Subject: [PATCH] wasm: answer a missing name in a ramfs or tmpfs directory
+ without a dentry
+
+ramfs and tmpfs pin every entry they hold in the dcache, so a name the
+dcache lacks in such a directory does not exist. The lookup allocates a
+dentry for it, finds nothing and frees it again; a failing execve in a
+PATH search pays for that on every try.
+
+walk_component and open_last_lookups now return ENOENT for such a name
+when fs.gmux_negative_lookup is 1. At 2 the lookup runs as well and
+fs.gmux_negative_mismatches counts answers it contradicts;
+fs.gmux_negative_lookups counts the names the guard covered. The guard
+is the filesystem magic, a simple_lookup directory, a name within
+NAME_MAX and no hash or revalidate operation on the directory. Default 0.
+---
+ fs/namei.c | 66 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/fs/namei.c b/fs/namei.c
+index 39452214d..71418f5c7 100644
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -1206,6 +1206,9 @@ static int sysctl_protected_symlinks __read_mostly;
+ static int sysctl_protected_hardlinks __read_mostly;
+ static int sysctl_protected_fifos __read_mostly;
+ static int sysctl_protected_regular __read_mostly;
++static int sysctl_negative_lookup __read_mostly;
++static unsigned long sysctl_negative_lookups;
++static unsigned long sysctl_negative_mismatches;
+ 
+ #ifdef CONFIG_SYSCTL
+ static const struct ctl_table namei_sysctls[] = {
+@@ -1245,6 +1248,29 @@ static const struct ctl_table namei_sysctls[] = {
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_TWO,
+ 	},
++	{
++		.procname	= "gmux_negative_lookup",
++		.data		= &sysctl_negative_lookup,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_TWO,
++	},
++	{
++		.procname	= "gmux_negative_lookups",
++		.data		= &sysctl_negative_lookups,
++		.maxlen		= sizeof(unsigned long),
++		.mode		= 0444,
++		.proc_handler	= proc_doulongvec_minmax,
++	},
++	{
++		.procname	= "gmux_negative_mismatches",
++		.data		= &sysctl_negative_mismatches,
++		.maxlen		= sizeof(unsigned long),
++		.mode		= 0444,
++		.proc_handler	= proc_doulongvec_minmax,
++	},
+ };
+ 
+ static int __init init_fs_namei_sysctls(void)
+@@ -2263,6 +2289,30 @@ static const char *handle_dots(struct nameidata *nd, enum last_type type)
+ 	return NULL;
+ }
+ 
++/*
++ * gmux: ramfs and tmpfs pin every entry they hold in the dcache, so a name the dcache lacks in
++ * such a directory does not exist; the lookup would allocate a dentry for it, find nothing and
++ * free it. With fs.gmux_negative_lookup at 1 the answer is ENOENT without that dentry; at 2 the
++ * lookup runs as well and the answers it contradicts are counted.
++ */
++static bool negative_lookup(const struct qstr *name, struct dentry *dir)
++{
++	unsigned long magic = dir->d_sb->s_magic;
++
++	return READ_ONCE(sysctl_negative_lookup) &&
++	       dir->d_inode->i_op->lookup == simple_lookup &&
++	       (magic == RAMFS_MAGIC || magic == TMPFS_MAGIC) && name->len <= NAME_MAX &&
++	       !(dir->d_flags & (DCACHE_OP_HASH | DCACHE_OP_REVALIDATE |
++				 DCACHE_OP_WEAK_REVALIDATE));
++}
++
++static void negative_lookup_verify(struct dentry *found)
++{
++	sysctl_negative_lookups++;
++	if (IS_ERR(found) ? PTR_ERR(found) != -ENOENT : d_is_positive(found))
++		sysctl_negative_mismatches++;
++}
++
+ static __always_inline const char *walk_component(struct nameidata *nd, int flags)
+ {
+ 	struct dentry *dentry;
+@@ -2280,7 +2330,15 @@ static __always_inline const char *walk_component(struct nameidata *nd, int flag
+ 	if (IS_ERR(dentry))
+ 		return ERR_CAST(dentry);
+ 	if (unlikely(!dentry)) {
++		bool absent = negative_lookup(&nd->last, nd->path.dentry);
++
++		if (absent && sysctl_negative_lookup == 1) {
++			sysctl_negative_lookups++;
++			return ERR_PTR(-ENOENT);
++		}
+ 		dentry = lookup_slow(&nd->last, nd->path.dentry, nd->flags);
++		if (absent)
++			negative_lookup_verify(dentry);
+ 		if (IS_ERR(dentry))
+ 			return ERR_CAST(dentry);
+ 	}
+@@ -4737,6 +4795,7 @@ static const char *open_last_lookups(struct nameidata *nd,
+ 	int open_flag = op->open_flag;
+ 	struct dentry *dentry;
+ 	const char *res;
++	bool absent = false;
+ 
+ 	nd->flags |= op->intent;
+ 
+@@ -4757,6 +4816,11 @@ static const char *open_last_lookups(struct nameidata *nd,
+ 	if (!(open_flag & O_CREAT)) {
+ 		if (WARN_ON_ONCE(nd->flags & LOOKUP_RCU))
+ 			return ERR_PTR(-ECHILD);
++		absent = negative_lookup(&nd->last, nd->path.dentry);
++		if (absent && sysctl_negative_lookup == 1) {
++			sysctl_negative_lookups++;
++			return ERR_PTR(-ENOENT);
++		}
+ 	} else {
+ 		if (nd->flags & LOOKUP_RCU) {
+ 			if (!try_to_unlazy(nd))
+@@ -4765,6 +4829,8 @@ static const char *open_last_lookups(struct nameidata *nd,
+ 	}
+ 
+ 	dentry = lookup_open(nd, file, op);
++	if (absent)
++		negative_lookup_verify(dentry);
+ 	if (IS_ERR(dentry))
+ 		return ERR_CAST(dentry);
+ 
+-- 
+2.43.0
+
