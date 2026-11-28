@@ -2555,6 +2555,24 @@ describe('Machine', () => {
 			expect(String(machine.crashed)).toMatch(/patch 0036/);
 		});
 
+		it('builds the router once per process memory under a shared kernel, not once per exec', async () => {
+			const r = rig({
+				sharedKernel: true,
+				syscallCache: true,
+				registry: new Map([['T', toyUser('toy-statx.wat')]])
+			});
+			const machine = new Machine(r.machineOptions);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('t');
+			await r.run(machine, () => r.output().includes('handled'));
+			const task = [...(machine as any).runners.values()].find((x: any) => x.user);
+			const global = () => new WebAssembly.Global({ value: 'i32', mutable: true }, 0);
+			const first = (machine as any).userEnv(task, global(), global(), global());
+			const again = (machine as any).userEnv(task, global(), global(), global());
+			expect(machine.stats.routeBuilds).toBe(1);
+			expect(again.__wasm_syscall_5).toBe(first.__wasm_syscall_5);
+		});
+
 		describe.each([
 			['through the hook', false],
 			['directly', true]

@@ -294,6 +294,8 @@ describe('the idle tables of a machine', () => {
 					words[rand(16) * 2] = rand(2);
 				} else if (op < 10) {
 					clock += BigInt(rand(60));
+					machine.syncClock();
+					expect(machine.clockNs).toBe(clock);
 					const expected = want();
 					const picked = machine.pickIdle();
 					expect(picked ? runners.indexOf(picked) : undefined).toBe(expected);

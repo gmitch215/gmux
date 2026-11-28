@@ -2,6 +2,7 @@ import { coreRegionPages, loadCore, type Core } from './core.ts';
 import { DlProcess, dylinkInfo, type DlMisses, type DlSaved, type DlView } from './dl.ts';
 import { clear, copyIn, copyOut, Domain, EFAULT, READ, stringLength, WRITE } from './domain.ts';
 import { Ingress, type IngressStream } from './ingress.ts';
+import type { Outbound } from './outbound.ts';
 import {
 	CACHE_DIRECT,
 	CACHE_HOOK,
@@ -193,6 +194,11 @@ export interface MachineOptions {
 	 * `checkpoint()` can turn every parked stack into bytes and `Machine.restore()` can rewind it
 	 */
 	asyncify?: boolean;
+	/**
+	 * the host's end of the machine's outbound connects (kernel patch 0047); without it every connect to an
+	 * address outside the machine is refused, and a checkpoint resets every stream it holds
+	 */
+	outbound?: Outbound;
 	/**
 	 * called when a program fsyncs or fdatasyncs a regular file, with the file as the kernel reads
 	 * it; the program's call returns once this resolves, so resolve once the bytes are durable.
@@ -951,6 +957,8 @@ export interface MachineStats {
 	statxChains: number;
 	/** with `syscallCache: 'verify'`: answers the cache held that the kernel then contradicted */
 	statxMismatches: number;
+	/** router instances built (userEnv): one per process memory under a shared kernel */
+	routeBuilds: number;
 	/** with `countSyscalls`: calls by syscall number */
 	syscalls: Record<number, number>;
 	/** host crossings into a fork child's own memory, and the bytes they moved */
@@ -1068,6 +1076,7 @@ export class Machine {
 		statxFineFills: 0,
 		statxChains: 0,
 		statxMismatches: 0,
+		routeBuilds: 0,
 		syscalls: {},
 		userCopies: 0,
 		userCopyBytes: 0,
@@ -1120,6 +1129,8 @@ export class Machine {
 	private readonly syncedPaths = new Set<string>();
 	/** statx answers by a hash of view, flags, mask and path, each with the generation it holds for */
 	private fsCache: StatxTable | null = null;
+	/** the router exports per process memory, under a shared kernel (userEnv) */
+	private readonly routers = new WeakMap<WebAssembly.Memory, Record<string, any>>();
 
 	/**
 	 * a machine that has not booted; `run` boots it. Its memory starts at `initialPages` 64 KiB
@@ -1127,6 +1138,7 @@ export class Machine {
 	 */
 	constructor(options: MachineOptions, initialPages = 15, keep = false) {
 		this.options = options;
+		options.outbound?.bind(() => this.raiseNet());
 		this.dlMisses = options.dlMisses ?? new Map();
 		// the kernel's static memory, recorded at build time (scripts/wasm/memory-note.ts)
 		const note = WebAssembly.Module.customSections(options.vmlinux, 'gmux.memory')[0];
@@ -1571,14 +1583,23 @@ export class Machine {
 				if (n > 0) new Uint8Array(self.memory.buffer).set(self.input.splice(0, n), buffer);
 				return n;
 			},
+			wasm_net_connect: (id: number, addr: number, port: number) =>
+				// no table: no route (ENETUNREACH), which is what a connect out got before patch 0047
+				self.options.outbound?.connect(id, addr >>> 0, port) ?? -101,
 			wasm_net_listen: (port: number, on: number) => self.net.listen(port, on !== 0),
 			wasm_net_next: (event: number, buf: number, cap: number) =>
-				self.net.next(self.memory, event, buf, cap),
+				self.net.next(self.memory, event, buf, cap) ||
+				(self.options.outbound?.next(self.memory, event, buf, cap) ?? 0),
 			wasm_net_send: (id: number, buf: number, n: number) =>
 				self.net.send(id, new Uint8Array(self.memory.buffer, buf, n)),
 			wasm_net_lend: (id: number, buf: number, n: number) =>
-				self.net.lend(self.memory, id, buf, n),
-			wasm_net_end: (id: number, how: number) => self.net.end(id, how)
+				self.options.outbound?.owns(id)
+					? self.options.outbound.lend(self.memory, id, buf, n)
+					: self.net.lend(self.memory, id, buf, n),
+			wasm_net_end: (id: number, how: number) =>
+				self.options.outbound?.owns(id)
+					? self.options.outbound.end(id, how)
+					: self.net.end(id, how)
 		};
 	}
 
@@ -2264,6 +2285,24 @@ export class Machine {
 			for (let n = 0; n <= 6; n++) env[`__wasm_syscall_${n}`] = kernel[`wasm_syscall_${n}`];
 			return env;
 		}
+		// a shared kernel's router reads nothing of the process but its memory, so one per memory serves every exec
+		const memory = env.memory as WebAssembly.Memory;
+		let router = this.shared ? this.routers.get(memory) : undefined;
+		if (!router) {
+			router = this.routeExports(runner, kernel, memory);
+			if (this.shared) this.routers.set(memory, router);
+			this.stats.routeBuilds++;
+		}
+		for (let n = 0; n <= 6; n++) env[`__wasm_syscall_${n}`] = router[`s${n}`];
+		return env;
+	}
+
+	/** the syscall router and its statx hit path over a process's memory (router.ts) */
+	private routeExports(
+		runner: Runner,
+		kernel: Record<string, any>,
+		memory: WebAssembly.Memory
+	): Record<string, any> {
 		const k: Record<string, unknown> = {};
 		const h: Record<string, unknown> = {};
 		for (let n = 0; n <= 6; n++) {
@@ -2290,7 +2329,7 @@ export class Machine {
 		const hit = this.fsCache
 			? new WebAssembly.Instance(modules.statx, {
 					env: {
-						user: env.memory as WebAssembly.Memory,
+						user: memory,
 						table: this.fsCache.memory,
 						machine: this.memory
 					},
@@ -2300,7 +2339,7 @@ export class Machine {
 					}
 				}).exports.hit
 			: () => MISS;
-		const router = new WebAssembly.Instance(modules.route, {
+		return new WebAssembly.Instance(modules.route, {
 			k: k as WebAssembly.ModuleImports,
 			h: h as WebAssembly.ModuleImports,
 			c: { 5: hit as WebAssembly.ImportValue },
@@ -2311,7 +2350,7 @@ export class Machine {
 			},
 			f: { 5: (id: number, result: number) => this.statxFinish(id, result) },
 			env: {
-				memory: env.memory as WebAssembly.Memory,
+				memory,
 				route: this.route!,
 				cache: new WebAssembly.Global(
 					{ value: 'i32', mutable: true },
@@ -2319,8 +2358,6 @@ export class Machine {
 				)
 			}
 		}).exports;
-		for (let n = 0; n <= 6; n++) env[`__wasm_syscall_${n}`] = router[`s${n}`];
-		return env;
 	}
 
 	private idleRoute(): number {
@@ -3889,6 +3926,17 @@ export class Machine {
 			this.options.phase?.('interrupt', false);
 			if (interrupted()) throw new Error('checkpoint during a user-mode interrupt');
 		}
+		// an outbound stream cannot be restored: the guest's socket is reset and the relay runs until it has
+		const outbound = this.options.outbound;
+		if (!this.running && outbound?.open) {
+			outbound.reset();
+			await this.run(
+				() => !outbound.open,
+				async () => {},
+				10_000
+			);
+			if (outbound.open) throw new Error('checkpoint: an outbound stream did not reset');
+		}
 		// the buffers a parked stream's reader gave back reach the kernel on its next event call: let the
 		// relay take them, or the snapshot would carry buffers nothing frees
 		if (!this.running && !this.net.blocker() && this.net.owes()) {
@@ -4340,7 +4388,7 @@ export class Machine {
 
 	/** changes whenever a stream gains something to read or its guest end closes, which a pump waiting on a stream can end its turn at */
 	get netActivity(): number {
-		return this.net.activity;
+		return this.net.activity + (this.options.outbound?.activity ?? 0);
 	}
 
 	/** raises the relay's interrupt for any stream that has room again; the site calls it between steps */
