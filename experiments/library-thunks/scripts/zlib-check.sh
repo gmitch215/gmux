@@ -24,32 +24,47 @@ case ${KATYBUG_ARCH:-x86_64} in
 esac
 dock="docker run --rm --platform $platform --memory 2g --cpus 2"
 rig=${RIG:-gmux-rig/k7z$sfx}
+# GMUX_GATE_ALPINE, GMUX_GATE_DEBIAN and GMUX_GATE_TRIXIE name prebuilt images with the compiler and zlib in them; no install runs in those
+alpine_img=${GMUX_GATE_ALPINE:-alpine:3.20}
+alpine_add="apk add --no-cache build-base zlib-dev zlib-static ${KB_CC:+clang lld} > /dev/null &&"
+deb_img=${GMUX_GATE_DEBIAN:-debian:bookworm-slim}
+deb_add='apt-get -qq update > /dev/null && apt-get -qq install -y gcc libc6-dev zlib1g-dev > /dev/null 2>&1 &&'
+trx_img=${GMUX_GATE_TRIXIE:-debian:trixie-slim}
+trx_add=$deb_add
+[ -n "${GMUX_GATE_ALPINE:-}" ] && alpine_add=
+[ -n "${GMUX_GATE_DEBIAN:-}" ] && deb_add=
+[ -n "${GMUX_GATE_TRIXIE:-}" ] && trx_add=
 on_host() {
 	if [ "$host" = local ]; then (cd && sh -c "$1"); else ssh "$host" "$1"; fi
 }
 out=${1:?usage: zlib-check.sh <out dir>}
 mkdir -p "$out/t"
-cp "$here/../zbench.c" "$here/../zpoison.c" "$out/t/"
+cp "$here/../zbench.c" "$here/../zpoison.c" "$here/../zpoison-so.c" "$out/t/"
 tar -C "$root/src/gmux/katybug" -cf "$out/t/src.tar" .
 tar -C "$out" -cf - t | on_host "mkdir -p ~/$rig && tar -C ~/$rig -xf -"
-on_host "$dock -v \"\$HOME/$rig/t:/t\" alpine:3.20 sh -c 'apk add --no-cache build-base zlib-dev zlib-static ${KB_CC:+clang lld} > /dev/null &&
+on_host "$dock -v \"\$HOME/$rig/t:/t\" $alpine_img sh -c '$alpine_add
 	mkdir -p /src && tar -C /src -xf /t/src.tar && ${KB_CC:-cc} -std=c11 -D_DEFAULT_SOURCE -DKB_ZLIB -O2 -static ${KB_CC:+-fuse-ld=lld -Wall -Wextra -Werror} -o /t/katybug /src/*.c -lm -lz &&
-	cc -O1 -fno-builtin -o /t/zbench-musl /t/zbench.c -lz && cc -O1 -fno-builtin -o /t/zpoison-musl /t/zpoison.c -lz &&
+	cc -O1 -fno-builtin -o /t/zbench-musl /t/zbench.c -lz -ldl && cc -O1 -fno-builtin -o /t/zpoison-musl /t/zpoison.c -lz &&
+	cc -shared -fPIC -o /t/libzpoison.so /t/zpoison-so.c -lz && cp -L /lib/libz.so.1 /t/libzlate.so &&
 	apk list -I zlib | head -1 > /t/zlib-musl.txt'"
-on_host "$dock -v \"\$HOME/$rig/t:/t\" debian:bookworm-slim sh -c 'apt-get -qq update > /dev/null &&
-	apt-get -qq install -y gcc libc6-dev zlib1g-dev > /dev/null 2>&1 && gcc -O1 -fno-builtin -o /t/zbench-glibc /t/zbench.c -lz &&
+on_host "$dock -v \"\$HOME/$rig/t:/t\" $deb_img sh -c '$deb_add
+	gcc -O1 -fno-builtin -o /t/zbench-glibc /t/zbench.c -lz -ldl &&
 	gcc -O1 -fno-builtin -o /t/zpoison-glibc /t/zpoison.c -lz &&
+	gcc -shared -fPIC -o /t/libzpoison.so /t/zpoison-so.c -lz && cp -L \$(gcc -print-file-name=libz.so.1) /t/libzlate.so &&
 	dpkg-query -W -f \"zlib1g \\\${Version}\\n\" zlib1g > /t/zlib-glibc.txt'"
 on_host "$dock -v \"\$HOME/$rig/t:/t\" debian/eol:bullseye-slim sh -c 'apt-get -qq update > /dev/null &&
-	apt-get -qq install -y gcc libc6-dev zlib1g-dev > /dev/null 2>&1 && gcc -O1 -fno-builtin -o /t/zbench-glibc11 /t/zbench.c -lz &&
+	apt-get -qq install -y gcc libc6-dev zlib1g-dev > /dev/null 2>&1 && gcc -O1 -fno-builtin -o /t/zbench-glibc11 /t/zbench.c -lz -ldl &&
 	gcc -O1 -fno-builtin -o /t/zpoison-glibc11 /t/zpoison.c -lz &&
+	gcc -shared -fPIC -o /t/libzpoison.so /t/zpoison-so.c -lz && cp -L \$(gcc -print-file-name=libz.so.1) /t/libzlate.so &&
 	dpkg-query -W -f \"zlib1g \\\${Version}\\n\" zlib1g > /t/zlib-glibc11.txt'"
-on_host "$dock -v \"\$HOME/$rig/t:/t\" debian:trixie-slim sh -c 'apt-get -qq update > /dev/null &&
-	apt-get -qq install -y gcc libc6-dev zlib1g-dev > /dev/null 2>&1 && gcc -O1 -fno-builtin -o /t/zbench-glibc13 /t/zbench.c -lz &&
+on_host "$dock -v \"\$HOME/$rig/t:/t\" $trx_img sh -c '$trx_add
+	gcc -O1 -fno-builtin -o /t/zbench-glibc13 /t/zbench.c -lz -ldl &&
 	gcc -O1 -fno-builtin -o /t/zpoison-glibc13 /t/zpoison.c -lz &&
+	gcc -shared -fPIC -o /t/libzpoison.so /t/zpoison-so.c -lz && cp -L \$(gcc -print-file-name=libz.so.1) /t/libzlate.so &&
 	dpkg-query -W -f \"zlib1g \\\${Version}\\n\" zlib1g > /t/zlib-glibc13.txt'"
 on_host "$dock -v \"\$HOME/$rig/t:/t\" fedora:41 sh -c 'dnf -q -y install gcc zlib-ng-compat-devel > /dev/null 2>&1 &&
-	gcc -O1 -fno-builtin -o /t/zbench-fedora /t/zbench.c -lz && gcc -O1 -fno-builtin -o /t/zpoison-fedora /t/zpoison.c -lz &&
+	gcc -O1 -fno-builtin -o /t/zbench-fedora /t/zbench.c -lz -ldl && gcc -O1 -fno-builtin -o /t/zpoison-fedora /t/zpoison.c -lz &&
+	gcc -shared -fPIC -o /t/libzpoison.so /t/zpoison-so.c -lz && cp -L /usr/lib64/libz.so.1 /t/libzlate.so &&
 	rpm -q zlib-ng-compat > /t/zlib-fedora.txt'"
 fail=0
 bad() {
@@ -70,24 +85,30 @@ for img in debian:bookworm-slim debian:trixie-slim alpine:3.20 debian/eol:bullse
 	[ "$tag" = fedora ] && libc=fedora
 	[ "$img" = debian/eol:bullseye-slim ] && libc=glibc11 && tag=bullseye
 	[ "$img" = debian:trixie-slim ] && libc=glibc13 && tag=trixie
+	run_img=$img
+	[ "$img" = alpine:3.20 ] && run_img=$alpine_img
+	[ "$img" = debian:bookworm-slim ] && run_img=$deb_img
+	[ "$img" = debian:trixie-slim ] && run_img=$trx_img
 	# streams over a libz that is not 1.2.13, 1.3.1 or 1.3.2 stay the guest's (1.2.11 differs at level 0, in
 	# deflateBound and in inflateSync; zlib-ng is another library); glibc 2.31 under katybug prints nothing in fault
 	streams_run=1
-	modes="bytes check stream-deflate stream-inflate stream-misc alloc fault"
+	modes="bytes check stream-deflate stream-inflate stream-misc stream-big alloc fields fault cap65 exitopen sighandler late dlpoison"
 	if [ "$tag" = fedora ] || [ "$tag" = bullseye ]; then streams_run=0; fi
-	[ "$tag" = bullseye ] && modes="bytes check stream-deflate stream-inflate stream-misc alloc"
+	[ "$tag" = bullseye ] && modes="bytes check stream-deflate stream-inflate stream-misc stream-big alloc fields cap65 exitopen sighandler late dlpoison"
+# MODES limits a run to a list of modes; with it set the compress2, poison and fork checks are skipped
+[ -n "${MODES:-}" ] && modes=$MODES
 	echo "## $tag: guest libz $(on_host "cat \$HOME/$rig/t/zlib-$libc.txt")"
 	# a guest run: guest <args...>; ARM is native, off or on; the log of the kernels is printed after the lines
 	guest() {
 		local arm=$1 prog=$2 envs=$3
 		shift 3
-		local pre="" dargs="$envs"
+		local pre="" dargs="$envs ${KB_EXTRA_ENV:-}"
 		[ $arm = on ] && pre=/t/katybug
 		if [ $arm = off ]; then
 			pre=/t/katybug
 			dargs="$dargs -e KATYBUG_PRIM=memcpy,memmove,memset,exp,log,pow"
 		fi
-		on_host "rm -f \$HOME/$rig/t/prim.log; $dock -v \"\$HOME/$rig/t:/t\" $dargs $img sh -c 'cd /t && KATYBUG_STATS=1 KATYBUG_PRIM_LOG=/t/prim.log $pre /t/$prog-$libc $* 2>&1 | grep -v ^katybug:; true'; cat \$HOME/$rig/t/prim.log 2> /dev/null || true"
+		on_host "rm -f \$HOME/$rig/t/prim.log; $dock -v \"\$HOME/$rig/t:/t\" $dargs $run_img sh -c 'cd /t && KATYBUG_STATS=1 KATYBUG_PRIM_LOG=/t/prim.log timeout 300 $pre /t/$prog-$libc $* 2>&1 | grep -v ^katybug:; true'; cat \$HOME/$rig/t/prim.log 2> /dev/null || true"
 	}
 	# zlib-ng's inflate writes into the unused tail of a longer destination with code its CPU features pick
 	# (7 bytes under katybug, none natively), which zlib's interface allows, so variant 5 says nothing there
@@ -109,6 +130,24 @@ for img in debian:bookworm-slim debian:trixie-slim alpine:3.20 debian/eol:bullse
 		diff "$out/$tag.$mode.off.out" "$out/$tag.$mode.on.out" | head -12 || true
 		# zlib-ng's stream calls need not equal the stock library's (its streams are the guest's in every arm), so
 		# for its stream modes the two katybug arms are what must agree
+		# a stream katybug holds keeps the allocator fields 0 (zstream.c, init): the one named difference, pinned
+		if [ $mode = fields ] && [ $streams_run = 1 ]; then
+			grep -q ' zalloc set zfree set$' "$out/$tag.fields.native.out" || bad "$tag fields: native did not set zalloc and zfree"
+			[ "$(grep -c ' zalloc null zfree null$' "$out/$tag.fields.on.out" || true)" -eq 2 ] || bad "$tag fields: the on arm's fields are not both null"
+			cmp -s "$out/$tag.fields.off.out" "$out/$tag.fields.native.out" || bad "$tag fields: off != native"
+			cmp -s <(grep -v zalloc "$out/$tag.fields.on.out") <(grep -v zalloc "$out/$tag.fields.native.out") || bad "$tag fields: on differs from native beyond the allocator fields"
+			echo "# $tag fields: pinned difference, native set/set, on null/null; other lines equal"
+			continue
+		fi
+		# the handler's pc is native's libc frame; katybug reports the thunked libz entry where a stream is taken (named)
+		if [ $mode = faultpc ]; then
+			for arm in off on; do
+				cmp -s <(grep -v ' pc ' "$out/$tag.$mode.$arm.out") <(grep -v ' pc ' "$out/$tag.$mode.native.out") || bad "$tag faultpc: $arm differs from native beyond the pc lines"
+			done
+			[ $streams_run = 0 ] && { cmp -s "$out/$tag.$mode.on.out" "$out/$tag.$mode.native.out" || bad "$tag faultpc: on differs from native where no stream is taken"; }
+			echo "# $tag faultpc: native pc $(grep -o ' pc .*' "$out/$tag.$mode.native.out" | sort -u | tr '\n' ';') | on pc $(grep -o ' pc .*' "$out/$tag.$mode.on.out" | sort -u | tr '\n' ';')"
+			continue
+		fi
 		arms="off on"
 		if [ "$tag" = fedora ]; then
 			case $mode in stream-* | alloc | fault) arms=on ;; esac
@@ -119,7 +158,8 @@ for img in debian:bookworm-slim debian:trixie-slim alpine:3.20 debian/eol:bullse
 		[ "$arms" = on ] && { cmp -s "$out/$tag.$mode.on.out" "$out/$tag.$mode.off.out" || bad "$tag $mode: on != off"; }
 		echo "# $tag $mode: stream entries: $(streams "$out/$tag.$mode.on")"
 	done
-	ran=$(cnt "$out/$tag.check.on" compress2)
+	[ -n "${MODES:-}" ] && continue
+ran=$(cnt "$out/$tag.check.on" compress2)
 	d=$(cnt "$out/$tag.stream-deflate.on" deflate)
 	i=$(cnt "$out/$tag.stream-inflate.on" inflate)
 	if [ "$tag" = fedora ]; then

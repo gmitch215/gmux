@@ -8,14 +8,18 @@
  * eight words moved by a memmove every round) and with the words renamed in
  * registers only. native: hashbench [MiB hashed per run] [runs]; wasm32:
  * run(variant, reps) and buffer are exports, the caller times. hashbench check
- * <md5|sha1|sha256|sha512|cksum> < file prints the digest (cksum: the crc and
- * the length), for comparison with md5sum, sha1sum, sha256sum, sha512sum and
- * cksum */
+ * <md5|sha1|sha256|sha512|b2|cksum> < file prints the digest (cksum: the crc
+ * and the length), for comparison with md5sum, sha1sum, sha256sum, sha512sum,
+ * b2sum and cksum */
 
 void kb_sha256_blocks(uint32_t st[8], const uint8_t* p, size_t n);
 void kb_sha1_blocks(uint32_t st[5], const uint8_t* p, size_t n);
 void kb_md5_blocks(uint32_t st[4], const uint8_t* p, size_t n);
 void kb_sha512_blocks(uint64_t st[8], const uint8_t* p, size_t n);
+void kb_blake2b_compress(
+    uint64_t h[8], const uint8_t blk[128], const uint64_t t[2],
+    const uint64_t f[2]
+);
 uint32_t kb_cksum_blocks(
     uint32_t crc, const uint8_t* tab, const uint8_t* p, size_t n
 );
@@ -113,6 +117,16 @@ static void md5_final(void* st, const uint8_t* p, size_t n) {
 static void sha512_final(void* st, const uint8_t* p, size_t n) {
     kb_sha512_blocks(st, p, n);
 }
+/* run() resets the counter; the bench never sets the final flag */
+static uint64_t b2_t;
+static void b2_final(void* st, const uint8_t* p, size_t n) {
+    const uint64_t f[2] = {0, 0};
+    for (; n; n--, p += 128) {
+        b2_t += 128;
+        const uint64_t t[2] = {b2_t, 0};
+        kb_blake2b_compress(st, p, t, f);
+    }
+}
 /* n groups of 8 bytes into the crc in the first state word */
 static void cksum_final(void* st, const uint8_t* p, size_t n) {
     uint32_t* crc = st;
@@ -185,6 +199,12 @@ static const struct variant {
           0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull}},
     {"cksum final", cksum_final, 1, 4, 8, {{0}}},
     {"cksum fast", cksum_fast, 1, 4, 8, {{0}}},
+    {"blake2b final", b2_final, 8, 8, 128,
+     .init.w64 = {
+         0x6a09e667f2bdc948ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull,
+         0xa54ff53a5f1d36f1ull, 0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
+         0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull
+     }},
 };
 #define NVARIANTS (sizeof variants / sizeof *variants)
 #define V_SHA256 3
@@ -192,6 +212,7 @@ static const struct variant {
 #define V_MD5 5
 #define V_SHA512 6
 #define V_CKSUM 7
+#define V_B2 9
 
 /* cksum.c's table (compiled with -DCRCTAB): row 0 the remainders of one byte,
  * row k the crc of a byte followed by k zero bytes */
@@ -234,6 +255,7 @@ static uint32_t run(int v, uint32_t reps) {
     const struct variant* s = &variants[v];
     union state st = s->init;
     uint32_t fold = 0;
+    b2_t = 0;
     for (uint32_t r = 0; r < reps; r++)
         s->fn(&st, buf, CHUNK / (size_t) s->block);
     for (int i = 0; i < s->words; i++)
@@ -300,6 +322,37 @@ static int check_cksum(void) {
     return 0;
 }
 
+/* blake2b-512 of stdin, the block held back until a byte follows it, as b2sum
+ * reads it */
+static int check_b2(void) {
+    union state st = variants[V_B2].init;
+    uint8_t blk[128];
+    size_t fill_n = 0;
+    uint64_t total = 0;
+    size_t got;
+    static uint8_t in[CHUNK];
+    const uint64_t more[2] = {0, 0}, last[2] = {~0ull, 0};
+    while ((got = fread(in, 1, sizeof in, stdin)) > 0)
+        for (size_t i = 0; i < got; i++) {
+            if (fill_n == sizeof blk) {
+                total += sizeof blk;
+                const uint64_t t[2] = {total, 0};
+                kb_blake2b_compress(st.w64, blk, t, more);
+                fill_n = 0;
+            }
+            blk[fill_n++] = in[i];
+        }
+    total += fill_n;
+    memset(blk + fill_n, 0, sizeof blk - fill_n);
+    const uint64_t t[2] = {total, 0};
+    kb_blake2b_compress(st.w64, blk, t, last);
+    for (int i = 0; i < 8; i++)
+        for (int b = 0; b < 8; b++)
+            printf("%02x", (unsigned) (st.w64[i] >> 8 * b & 255));
+    printf("\n");
+    return 0;
+}
+
 /* the digest of stdin, padded the way the hashes pad */
 static int check(const char* alg) {
     int v = !strcmp(alg, "sha256")   ? V_SHA256
@@ -307,6 +360,7 @@ static int check(const char* alg) {
             : !strcmp(alg, "md5")    ? V_MD5
             : !strcmp(alg, "sha512") ? V_SHA512
                                      : -1;
+    if (!strcmp(alg, "b2")) return check_b2();
     if (!strcmp(alg, "cksum")) return check_cksum();
     if (v < 0) return 2;
     const struct variant* s = &variants[v];

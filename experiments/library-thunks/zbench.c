@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -7,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -1134,6 +1137,106 @@ static void streams_misc(void) {
     set_wrong();
 }
 
+/* single calls over buffers longer than the host's window (1 MiB, one byte
+ * either side, 3 MiB, 16 MiB): one deflate or inflate call per line, the
+ * return code, avail_*, totals, adler and the output hash after it. the large
+ * sizes run a reduced matrix (levels and flushes) to keep the katybug arm
+ * inside a few minutes */
+#define BIG_WIN (1u << 20)
+static const size_t big_sizes[] = {
+    BIG_WIN - 1, BIG_WIN, BIG_WIN + 1, 3u << 20, 16u << 20
+};
+static const int big_wbits[] = {15, -15, 31};
+static const int big_flush[] = {Z_NO_FLUSH,   Z_PARTIAL_FLUSH, Z_SYNC_FLUSH,
+                                Z_FULL_FLUSH, Z_BLOCK,         Z_FINISH};
+
+static void big_deflate(
+    const uint8_t* in, size_t ai, size_t ao, int level, int wbits, int flush
+) {
+    z_stream z;
+    uint8_t* out = malloc(ao);
+    memset(&z, 0, sizeof z);
+    settag("big deflate ai%zu ao%zu L%d w%d f%d", ai, ao, level, wbits, flush);
+    int rc = deflateInit2(&z, level, Z_DEFLATED, wbits, 8, Z_DEFAULT_STRATEGY);
+    z.next_in = (z_const Bytef*) in;
+    z.avail_in = (uInt) ai;
+    z.next_out = out;
+    z.avail_out = (uInt) ao;
+    rc = deflate(&z, flush);
+    show(rc, &z, out, ao - z.avail_out);
+    printf("%s end %d\n", tag, deflateEnd(&z));
+    free(out);
+}
+
+/* zin holds the compressed stream and zeros after it: an avail_in past the
+ * stream's end leaves unused input, as a real short read does */
+static void big_inflate(
+    const uint8_t* zin, size_t ai, size_t ao, int wbits, int flush
+) {
+    z_stream z;
+    uint8_t* out = malloc(ao);
+    memset(&z, 0, sizeof z);
+    settag("big inflate ai%zu ao%zu w%d f%d", ai, ao, wbits, flush);
+    int rc = inflateInit2(&z, wbits);
+    z.next_in = (z_const Bytef*) zin;
+    z.avail_in = (uInt) ai;
+    z.next_out = out;
+    z.avail_out = (uInt) ao;
+    rc = inflate(&z, flush);
+    show(rc, &z, out, ao - z.avail_out);
+    printf("%s end %d\n", tag, inflateEnd(&z));
+    free(out);
+}
+
+static void streams_big(void) {
+    static const int levels[] = {0, 1, 6, 9};
+    static const int huge_wbits[] = {15, 31};
+    static const int huge_flush[] = {Z_NO_FLUSH, Z_FINISH};
+    static const int inf_flush[] = {Z_NO_FLUSH, Z_SYNC_FLUSH, Z_FINISH};
+    const size_t full = 16u << 20;
+    uint8_t* big = input(full, 0);
+    for (size_t k = 0; k < sizeof big_sizes / sizeof *big_sizes; k++) {
+        size_t s = big_sizes[k];
+        if (s <= BIG_WIN + 1) {
+            for (int w = 0; w < 3; w++)
+                for (int l = 0; l < 4; l++)
+                    for (int f = 0; f < 6; f++)
+                        big_deflate(
+                            big, s, s, levels[l], big_wbits[w], big_flush[f]
+                        );
+        }
+        else {
+            for (int w = 0; w < 2; w++)
+                for (int f = 0; f < 2; f++)
+                    big_deflate(big, s, s, 1, huge_wbits[w], huge_flush[f]);
+        }
+        for (int w = 0; w < 3; w++)
+            for (int f = 0; f < 6; f++) {
+                big_deflate(big, s, 4096, 6, big_wbits[w], big_flush[f]);
+                big_deflate(big, 4096, s, 6, big_wbits[w], big_flush[f]);
+            }
+    }
+    for (int w = 0; w < 3; w++) {
+        uint8_t* zz;
+        size_t zn = comp(big_wbits[w], 6, big, full, &zz);
+        uint8_t* zin = calloc(full + 64, 1);
+        memcpy(zin, zz, zn);
+        for (size_t k = 0; k < sizeof big_sizes / sizeof *big_sizes; k++) {
+            size_t s = big_sizes[k];
+            if (s <= BIG_WIN + 1)
+                for (int f = 0; f < 3; f++)
+                    big_inflate(zin, s, s, big_wbits[w], inf_flush[f]);
+            else
+                big_inflate(zin, s, s, big_wbits[w], Z_FINISH);
+            big_inflate(zin, s, 4096, big_wbits[w], Z_FINISH);
+            big_inflate(zin, 4096, s, big_wbits[w], Z_FINISH);
+        }
+        free(zz);
+        free(zin);
+    }
+    free(big);
+}
+
 /* a stream with a zalloc: the guest's own init runs and every allocation is
  * the guest's */
 static int allocs, frees;
@@ -1174,6 +1277,158 @@ static void hazard_alloc(void) {
     }
     free(zz);
     free(out);
+    free(in);
+}
+
+/* the allocator fields after init: native libz fills in its own zcalloc and
+ * zcfree when the guest passes none; a stream katybug holds keeps them 0 */
+static void hazard_fields(void) {
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    settag("fields deflate");
+    int rc = deflateInit(&z, 6);
+    printf(
+        "%s init %d zalloc %s zfree %s\n", tag, rc, z.zalloc ? "set" : "null",
+        z.zfree ? "set" : "null"
+    );
+    printf("%s end %d\n", tag, deflateEnd(&z));
+    memset(&z, 0, sizeof z);
+    settag("fields inflate");
+    rc = inflateInit(&z);
+    printf(
+        "%s init %d zalloc %s zfree %s\n", tag, rc, z.zalloc ? "set" : "null",
+        z.zfree ? "set" : "null"
+    );
+    printf("%s end %d\n", tag, inflateEnd(&z));
+}
+
+/* 65 streams initialised and never ended: the table holds 64, so the 65th is
+ * the guest's; every stream's output must equal native's */
+static void hazard_cap65(void) {
+    static z_stream zs[65];
+    uint8_t out[4096];
+    size_t n = 3000;
+    uint8_t* in = input(n, 0);
+    for (int i = 0; i < 65; i++) {
+        memset(&zs[i], 0, sizeof zs[i]);
+        settag("cap65 %d", i);
+        printf("%s init %d\n", tag, deflateInit(&zs[i], 6));
+        zs[i].next_in = in;
+        zs[i].avail_in = (uInt) n;
+        zs[i].next_out = out;
+        zs[i].avail_out = sizeof out;
+        show(
+            deflate(&zs[i], Z_FINISH), &zs[i], out, sizeof out - zs[i].avail_out
+        );
+    }
+}
+
+/* a stream still open when main returns: the process exits with it owned */
+static void hazard_exitopen(void) {
+    z_stream z;
+    uint8_t out[4096];
+    uint8_t* in = input(20000, 0);
+    memset(&z, 0, sizeof z);
+    settag("exitopen deflate");
+    printf("%s init %d\n", tag, deflateInit(&z, 9));
+    z.next_in = in;
+    z.avail_in = 20000;
+    z.next_out = out;
+    z.avail_out = sizeof out;
+    show(deflate(&z, Z_NO_FLUSH), &z, out, sizeof out - z.avail_out);
+}
+
+/* the handler deflates a second stream while the first is between two calls */
+static z_stream sig_z;
+static uint8_t sig_out[4096];
+static uint8_t* sig_in;
+
+static void on_usr1(int sig) {
+    (void) sig;
+    settag("sighandler second");
+    show(
+        deflate(&sig_z, Z_FINISH), &sig_z, sig_out,
+        sizeof sig_out - sig_z.avail_out
+    );
+}
+
+static void hazard_sighandler(void) {
+    z_stream z;
+    uint8_t out[4096];
+    uint8_t* in = input(30000, 0);
+    memset(&z, 0, sizeof z);
+    memset(&sig_z, 0, sizeof sig_z);
+    deflateInit(&z, 6);
+    deflateInit(&sig_z, 1);
+    sig_in = input(5000, 1);
+    sig_z.next_in = sig_in;
+    sig_z.avail_in = 5000;
+    sig_z.next_out = sig_out;
+    sig_z.avail_out = sizeof sig_out;
+    signal(SIGUSR1, on_usr1);
+    settag("sighandler first");
+    z.next_in = in;
+    z.avail_in = 30000;
+    z.next_out = out;
+    z.avail_out = sizeof out;
+    show(deflate(&z, Z_NO_FLUSH), &z, out, sizeof out - z.avail_out);
+    raise(SIGUSR1);
+    settag("sighandler first");
+    z.next_out = out;
+    z.avail_out = sizeof out;
+    show(deflate(&z, Z_FINISH), &z, out, sizeof out - z.avail_out);
+}
+
+/* libz opened by dlopen after start, from a copy of the image's libz so that
+ * its own mapping is new; a stream over it must equal native's */
+static void hazard_late(void) {
+    void* h = dlopen("/t/libzlate.so", RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        printf("late dlopen failed\n");
+        return;
+    }
+    int (*init)(z_streamp, int, const char*, int) = dlsym(h, "deflateInit_");
+    int (*def)(z_streamp, int) = dlsym(h, "deflate");
+    int (*end)(z_streamp) = dlsym(h, "deflateEnd");
+    printf("late symbols %s\n", init && def && end ? "found" : "missing");
+    if (!init || !def || !end) return;
+    z_stream z;
+    uint8_t out[4096];
+    uint8_t* in = input(20000, 0);
+    memset(&z, 0, sizeof z);
+    settag("late deflate");
+    printf("%s init %d\n", tag, init(&z, 6, ZLIB_VERSION, (int) sizeof z));
+    z.next_in = in;
+    z.avail_in = 20000;
+    z.next_out = out;
+    z.avail_out = sizeof out;
+    show(def(&z, Z_FINISH), &z, out, sizeof out - z.avail_out);
+    printf("%s end %d\n", tag, end(&z));
+    free(in);
+}
+
+/* an object importing deflateSetHeader is opened while a stream is owned; the
+ * owned stream goes on, and the object's own call runs */
+static void hazard_dlpoison(void) {
+    z_stream z;
+    uint8_t out[4096];
+    uint8_t* in = input(20000, 0);
+    memset(&z, 0, sizeof z);
+    settag("dlpoison deflate");
+    printf("%s init %d\n", tag, deflateInit(&z, 6));
+    z.next_in = in;
+    z.avail_in = 10000;
+    z.next_out = out;
+    z.avail_out = sizeof out;
+    show(deflate(&z, Z_NO_FLUSH), &z, out, sizeof out - z.avail_out);
+    void* h = dlopen("/t/libzpoison.so", RTLD_NOW | RTLD_LOCAL);
+    printf("dlpoison open %s\n", h ? "yes" : "no");
+    int (*run)(void) = h ? dlsym(h, "poison_run") : NULL;
+    if (run) printf("dlpoison run %d\n", run());
+    z.next_out = out;
+    z.avail_out = sizeof out;
+    show(deflate(&z, Z_FINISH), &z, out, sizeof out - z.avail_out);
+    printf("%s end %d\n", tag, deflateEnd(&z));
     free(in);
 }
 
@@ -1334,6 +1589,113 @@ static void hazard_fault(void) {
     sigaction(SIGSEGV, &sa, NULL);
     for (int infl = 0; infl < 2; infl++)
         for (int side = 0; side < 2; side++) fault_case(infl, side);
+}
+
+/* the fault as the handler sees it: the pc it gets, the address and code of
+ * the first fault. shapes: 0 input runs into an unmapped page, 1 output does,
+ * 2 output runs into a read-only page, 3 input into a PROT_NONE page */
+static volatile uint64_t f_pc, f_addr;
+static volatile int f_code;
+/* the first page index of the region that is unmapped in the current case */
+static long f_unmapped;
+
+static void on_prot(int sig, siginfo_t* si, void* ctx) {
+    (void) sig;
+    ucontext_t* uc = ctx;
+#if defined(__aarch64__)
+    uint64_t pc = uc->uc_mcontext.pc;
+#else
+    uint64_t pc = uc->uc_mcontext.gregs[REG_RIP];
+#endif
+    if (!hits)
+        f_pc = pc, f_addr = (uintptr_t) si->si_addr, f_code = si->si_code;
+    uint8_t* pg = (uint8_t*) ((uintptr_t) si->si_addr & ~(uintptr_t) 4095);
+    long k = (long) (pg - region) / 4096;
+    if (k >= f_unmapped ? mmap(
+                              pg, 4096, PROT_READ | PROT_WRITE,
+                              MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0
+                          ) != pg
+                        : mprotect(pg, 4096, PROT_READ | PROT_WRITE) != 0)
+        _exit(70);
+    if (hits < 8) fault_page[hits] = k;
+    hits++;
+    for (long i = 0; fix && i < 4096; i++) {
+        long j = (long) (pg - region) + i - fix_at;
+        if (j >= 0 && j < fix_len) pg[i] = fix[j];
+    }
+}
+
+static void pc_case(int infl, int shape) {
+    uint8_t* src = input(6000, 0);
+    uint8_t* zz;
+    size_t zn = comp(15, 6, src, 6000, &zz);
+    const uint8_t* data = infl ? zz : src;
+    size_t dn = infl ? zn : 6000;
+    region = mmap(
+        NULL, 8 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
+        0
+    );
+    f_unmapped = shape < 2 ? 2 : 3;
+    munmap(region + f_unmapped * 4096, (8 - f_unmapped) * 4096);
+    if (shape == 2) mprotect(region + 2 * 4096, 4096, PROT_READ);
+    if (shape == 3) mprotect(region + 2 * 4096, 4096, PROT_NONE);
+    uint8_t* heap = malloc(60000);
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (infl)
+        inflateInit(&z);
+    else
+        deflateInit(&z, 6);
+    hits = 0;
+    fix = NULL, fix_at = 0, fix_len = 0;
+    uint8_t* out = heap;
+    if (shape == 0 || shape == 3) {
+        uint8_t* in = region + 2 * 4096 - 1000;
+        memcpy(in, data, 1000);
+        fix = data, fix_at = 2 * 4096 - 1000, fix_len = (long) dn;
+        z.next_in = in;
+        z.avail_in = (uInt) dn;
+    }
+    else {
+        z.next_in = (z_const Bytef*) data;
+        z.avail_in = (uInt) dn;
+        out = region + 2 * 4096 - 300;
+    }
+    z.next_out = out;
+    z.avail_out = 60000;
+    settag("pc %s shape %d", infl ? "inflate" : "deflate", shape);
+    int rc = infl ? inflate(&z, Z_FINISH) : deflate(&z, Z_FINISH);
+    show(rc, &z, out, 60000 - z.avail_out);
+    printf(
+        "%s hits %d first %ld code %d\n", tag, (int) hits,
+        (long) (f_addr - (uintptr_t) region), (int) f_code
+    );
+    Dl_info di;
+    if (hits && dladdr((void*) (uintptr_t) f_pc, &di) && di.dli_fname) {
+        const char* b = strrchr(di.dli_fname, '/');
+        printf(
+            "%s pc %s %s\n", tag, b ? b + 1 : di.dli_fname,
+            di.dli_sname ? di.dli_sname : "?"
+        );
+    }
+    else
+        printf("%s pc none\n", tag);
+    printf("%s end %d\n", tag, infl ? inflateEnd(&z) : deflateEnd(&z));
+    free(heap);
+    munmap(region, 8 * 4096);
+    free(zz);
+    free(src);
+}
+
+static void hazard_faultpc(void) {
+    struct sigaction sa;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_prot;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, NULL);
+    for (int infl = 0; infl < 2; infl++)
+        for (int shape = 0; shape < 4; shape++) pc_case(infl, shape);
 }
 // #endregion
 
@@ -1522,9 +1884,18 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "stream-inflate"))
         return streams_inflate(), 0;
     if (argc > 1 && !strcmp(argv[1], "stream-misc")) return streams_misc(), 0;
+    if (argc > 1 && !strcmp(argv[1], "stream-big")) return streams_big(), 0;
     if (argc > 1 && !strcmp(argv[1], "alloc")) return hazard_alloc(), 0;
+    if (argc > 1 && !strcmp(argv[1], "fields")) return hazard_fields(), 0;
     if (argc > 1 && !strcmp(argv[1], "fork")) return hazard_fork(), 0;
     if (argc > 1 && !strcmp(argv[1], "fault")) return hazard_fault(), 0;
+    if (argc > 1 && !strcmp(argv[1], "faultpc")) return hazard_faultpc(), 0;
+    if (argc > 1 && !strcmp(argv[1], "cap65")) return hazard_cap65(), 0;
+    if (argc > 1 && !strcmp(argv[1], "exitopen")) return hazard_exitopen(), 0;
+    if (argc > 1 && !strcmp(argv[1], "sighandler"))
+        return hazard_sighandler(), 0;
+    if (argc > 1 && !strcmp(argv[1], "late")) return hazard_late(), 0;
+    if (argc > 1 && !strcmp(argv[1], "dlpoison")) return hazard_dlpoison(), 0;
     if (argc > 4 && !strcmp(argv[1], "gzrun"))
         return gzrun(
             argv[2], atol(argv[3]), atoi(argv[4]),
@@ -1541,7 +1912,9 @@ int main(int argc, char** argv) {
     fprintf(
         stderr, "usage: zbench bytes | check | corpus <file> | run "
                 "crc|adl|def|inf <iters> [corpus] | stream-deflate | "
-                "stream-inflate | stream-misc | alloc | fork | fault | gz gen "
+                "stream-inflate | stream-misc | stream-big | alloc | fields | "
+                "fork | fault | faultpc | cap65 | exitopen | sighandler | late "
+                "| dlpoison | gz gen "
                 "<mib> <file> | gz c|d <in> <out> [wbits [level]] | gzrun "
                 "c|cd <mib> <level> [chunk]\n"
     );

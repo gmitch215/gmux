@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { appendCpio } from '../../../scripts/wasm/cpio-append.ts';
 import { Machine } from '../../../src/worker/machine/machine.ts';
+import { sampleOk } from './zlib-table.ts';
 
 /**
  * zbench's crc32, adler32, compress2 and uncompress over a guest libz, in a machine under node (V8, the engine
@@ -13,7 +14,8 @@ import { Machine } from '../../../src/worker/machine/machine.ts';
  *
  * env: BUNDLE (a kernel build: initramfs.bin or initrd.cpio, busybox.wasm, vmlinux.wasm, manifest.json), WASM
  * (katybug.wasm) and INST (its instrumented build), GUEST (zlib-guest.sh's output), HOSTBENCH (zbench built on this
- * host), OUT (the samples file), CPU, LOCK, QUIET (quiet.sh); REPS (5), OPS ("crc adl def inf"), ITERS ("100 100 3 30",
+ * host), OUT (the samples file), CPU, LOCK, QUIET (quiet.sh), ENGINES (process names read at each sample's edges),
+ * EXPECT (JSON, op to the native digest line of that op; required when ARMS has no native); REPS (5), OPS ("crc adl def inf"), ITERS ("100 100 3 30",
  * one per op), ARMS ("native kernel off"; "four" is the four whole-buffer kernels without the stream entries).
  * An op written gzrun:<c|cd>:<MiB>:<level>:<chunk> is zbench's gzip-format stream over generated data (its ITERS
  * entry is unused)
@@ -89,6 +91,32 @@ const take = () => {
 	}
 };
 const q = () => spawnSync('bash', [quiet, cpu, '1'], { encoding: 'utf8' }).stdout.trim().split(' ')[1] ?? '?';
+// the engines the launch prompt names (ENGINES, space-separated process names): yes or no each, at a sample's edges
+const engines = env('ENGINES', '').split(' ').filter(Boolean);
+// CPU seconds a process has used (utime + stime from /proc/<pid>/stat; CLK_TCK is 100 on Linux)
+const cpuSeconds = (pid: string) => {
+	try {
+		const f = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]!.split(' ');
+		return (Number(f[11]) + Number(f[12])) / 100;
+	} catch {
+		return 0;
+	}
+};
+const engineRead = () =>
+	engines.map((e) => {
+		const pids = spawnSync('pgrep', ['-x', e], { encoding: 'utf8' }).stdout.split(/\s+/).filter(Boolean);
+		return { e, up: pids.length > 0, cpu: pids.reduce((s, p) => s + cpuSeconds(p), 0), at: performance.now() };
+	});
+// per engine: yes or no, and with a start reading its CPU share since that reading (percent of one core)
+const engineState = (now: ReturnType<typeof engineRead>, from?: ReturnType<typeof engineRead>) =>
+	now
+		.map((n, i) => {
+			const f = from?.[i];
+			const share = f ? ((n.cpu - f.cpu) / ((n.at - f.at) / 1000)) * 100 : undefined;
+			return `${n.e}=${n.up ? 'yes' : 'no'}${share === undefined ? '' : `:cpu=${share.toFixed(1)}`}`;
+		})
+		.join(';') || 'none-named';
+const loadAvg = () => readFileSync('/proc/loadavg', 'utf8').split(' ').slice(0, 3).join(' ');
 const sample = async <T extends { ms: number }>(run: () => Promise<T> | T) => {
 	for (let t = 0; ; t++) {
 		take();
@@ -112,7 +140,10 @@ const native = (cmd: string) => {
 	return { ms: performance.now() - t, text: r.stdout };
 };
 
-writeFileSync(out, 'arm\top\titers\trep\tms\tquiet_before\tquiet_after\tok\tdigest\tstatus\n');
+writeFileSync(
+	out,
+	'arm\top\titers\trep\tms\tquiet_before\tquiet_after\tok\tdigest\tstatus\tload_before\tload_after\tengines_before\tengines_after\tfile\n'
+);
 console.log(`node ${process.version}, V8 ${process.versions.v8}, cpu ${cpu}`);
 await machine.run(() => output.includes('# '), sleep, 300_000);
 const hostCorpus = `${out}.corpus`;
@@ -128,7 +159,11 @@ for (const op of ops) {
 	const r = await guest(`rm -f /tmp/pz; KATYBUG_STATS=1 KATYBUG_PRIM_LOG=/tmp/pz zbench ${probe}; cat /tmp/pz`);
 	console.log(`kernels ${op}: ${r.text.split('\n').filter((l) => l.includes('katybug: prim')).pop() ?? 'none'}`);
 }
-const want = new Map<string, string>();
+// the reference per op: EXPECT when given, else the native arm's digest from this process
+const want = new Map<string, string>(Object.entries(JSON.parse(env('EXPECT', '{}')) as Record<string, string>));
+if (!arms.includes('native')) {
+	for (const op of ops) if (!want.has(op)) throw new Error(`no expected digest for ${op}: set EXPECT when ARMS has no native`);
+}
 const prim = (arm: string) =>
 	arm === 'off' ? `KATYBUG_PRIM=${OFF} ` : arm === 'four' ? `KATYBUG_PRIM=${OFF},${FOUR} ` : '';
 const cmdOf = (arm: string, op: string, n: string) => {
@@ -142,13 +177,19 @@ for (let rep = 0; rep < reps; rep++)
 		for (const arm of arms) {
 			if (dead.has(`${arm}-${op}`)) continue;
 			const n = iters[i]!;
-			const s = await sample(async () => (arm === 'native' ? native(cmdOf(arm, op, n)) : guest(cmdOf(arm, op, n))));
+			const s = await sample(async () => {
+					const lb = loadAvg();
+					const e0 = engineRead();
+						const eb = engineState(e0);
+					const r = arm === 'native' ? native(cmdOf(arm, op, n)) : await guest(cmdOf(arm, op, n));
+					return { ...r, lb, eb, la: loadAvg(), ea: engineState(engineRead(), e0) };
+				});
 			const digest = s.text.trim().split('\n').pop() ?? 'none';
-			if (arm === 'native') want.set(op, digest);
+			if (arm === 'native' && !want.has(op)) want.set(op, digest);
 			const status = 'status' in s ? s.status : '-';
-			const ok = Number(digest === want.get(op) && (status === '-' || status === '0'));
+			const ok = sampleOk(digest, status, want.get(op));
 			if (!ok) console.log(`check failed: ${arm} ${op}: status ${status}, got ${JSON.stringify(digest)}, want ${JSON.stringify(want.get(op))}`);
-			const row = [arm, op, n, rep, s.ms.toFixed(1), s.q0, s.q1, ok, digest.replaceAll('\t', ' '), status].join('\t');
+			const row = [arm, op, n, rep, s.ms.toFixed(1), s.q0, s.q1, ok, digest.replaceAll('\t', ' '), status, s.lb, s.la, s.eb, s.ea, basename(out)].join('\t');
 			appendFileSync(out, `${row}\n`);
 			console.log(row);
 			failedInARow = ok ? 0 : failedInARow + 1;
