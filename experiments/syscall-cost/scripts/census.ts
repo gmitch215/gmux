@@ -32,7 +32,7 @@ import { sqlite } from '../../write-back/scripts/sqlite.ts';
  */
 const root = new URL('../../../', import.meta.url).pathname;
 const [workload] = process.argv.slice(2);
-if (!['configure', 'fork', 'lsl', 'userland', 'gap', 'guest'].includes(workload ?? ''))
+if (!['configure', 'fork', 'lsl', 'userland', 'gap', 'guest', 'fresh', 'procmiss', 'mutate', 'repeat'].includes(workload ?? ''))
 	throw new Error('usage: census.ts <configure|fork|lsl|userland|gap|guest>');
 const mode = process.env.MODE ?? 'count';
 const build = process.env.GMUX_BUILD ?? join(root, 'build');
@@ -42,7 +42,7 @@ const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest(
 const manifest = JSON.parse(readFileSync(join(kernel, 'manifest.json'), 'utf8'));
 const n = Number(
 	process.env.N ??
-		{ configure: 300, fork: 300, lsl: 1000, userland: 40, gap: 200, guest: 2048 }[workload!]
+		{ configure: 300, fork: 300, lsl: 1000, userland: 40, gap: 200, guest: 2048 }[workload!] ?? 900
 );
 
 const names = new Map<number, string>();
@@ -54,7 +54,24 @@ if (process.env.NR_TABLE)
 const nameOf = (nr: number) => names.get(nr) ?? `nr${nr}`;
 
 // the scripts the machine runs, one line per step (a typed line is cut near 1,020 bytes)
+// the failing-execve arms: a command the PATH search never finds, with the search path 40 misses long, so the
+// misses outweigh the vfork and exit around them. fresh: a new name every time; procmiss: a path under /proc,
+// which the answer refuses; mutate: a file created in /tmp before each miss; repeat: one name every time
+const missPath = `${Array(20).fill('/sbin:/usr/sbin').join(':')}:/bin`;
+const procPath = `${Array(20).fill('/proc/x:/proc/y').join(':')}:/bin`;
+const missLoop = (body: string, path = missPath) => `
+export PATH=${path}
+i=0
+while [ $i -lt ${n} ]; do
+	i=$((i+1))
+	${body}
+done
+`;
 const scripts: Record<string, string> = {
+	fresh: missLoop('nosuch$i 2> /dev/null'),
+	procmiss: missLoop('nosuch$i 2> /dev/null', procPath),
+	mutate: missLoop(': > /tmp/m$i; nosuch$i 2> /dev/null'),
+	repeat: missLoop('nosuch 2> /dev/null'),
 	configure: `
 cd /tmp
 i=0
@@ -116,7 +133,11 @@ bash /work/u.sh
 `
 };
 const runner = workload === 'userland' ? 'sh /work/setup.sh' : 'sh /work/w.sh';
-writeFileSync(join(work, 'w.sh'), scripts[workload!]!);
+// PATHFIX=<dirs> sets the script's PATH, so a program is found in its first directory and no execve fails first
+// NEGATIVE=0|1|2 sets fs.gmux_negative_lookup (kernel patch 0050) before the workload
+const negative = process.env.NEGATIVE ? `echo ${process.env.NEGATIVE} > /proc/sys/fs/gmux_negative_lookup\n` : '';
+const negativeEnd = negative ? 'echo "negative mismatches $(cat /proc/sys/fs/gmux_negative_mismatches) covered $(cat /proc/sys/fs/gmux_negative_lookups)"\n' : '';
+writeFileSync(join(work, 'w.sh'), `${negative}${process.env.PATHFIX ? `export PATH=${process.env.PATHFIX}\n` : ''}${scripts[workload!]!}${negativeEnd}`);
 writeFileSync(join(work, 'setup.sh'), scripts.userland!);
 const files = [`/work/w.sh=${join(work, 'w.sh')}`, `/work/setup.sh=${join(work, 'setup.sh')}`];
 // the machine has no headers, so configure's system-file probes get twenty small ones
@@ -336,6 +357,8 @@ const FD_CALLS = new Set([
 	'fchown', 'sendfile', 'fchdir'
 ]);
 const STAT_CALLS = new Set(['newfstatat', 'fstat', 'statx', 'faccessat', 'faccessat2', 'statfs']);
+// calls whose return and options the report tallies (P14-c's candidate table)
+const SHAPED = new Set(['waitid', 'wait4', 'dup3', 'dup', 'close', 'execve']);
 const SYSTEM = ['/usr/', '/lib/', '/etc/', '/bin/', '/sbin/', '/opt/'];
 const O_WRITE = 0o1 | 0o2 | 0o100 | 0o1000;
 const O_DIRECTORY = 0o200000;
@@ -367,6 +390,7 @@ function collector() {
 	const txns = new Map<string, number>();
 	const sysPaths = new Map<string, number>();
 	const absent = new Map<string, number>();
+	const shapes = new Map<string, number>();
 	const tasks = new Set<number>();
 	// every absolute system path opened, exec'd or stat'd
 	const touched = new Set<string>();
@@ -389,6 +413,8 @@ function collector() {
 			return;
 		}
 		events++;
+		if (SHAPED.has(name))
+			bump(shapes, `${name}${name === 'waitid' ? ` options=0x${(c.args[3]! >>> 0).toString(16)}` : ''} ret=${c.ret < 0 ? c.ret : 'ok'}`);
 		if (c.ret >= 0 && ['openat', 'statx', 'newfstatat', 'faccessat', 'faccessat2'].includes(name))
 			note(c.string(c.args[1]!));
 		if (c.ret < 0 && (STAT_CALLS.has(name) || name === 'openat') && c.ret === -2)
@@ -434,6 +460,7 @@ function collector() {
 			touchedSystemPaths: [...touched].sort(),
 			unclosed: open.size,
 			absent: Object.fromEntries(absent),
+			shapes: Object.fromEntries([...shapes].sort()),
 			topShapes: top(txns, 15),
 			topSystemPaths: top(sysPaths, 10)
 		})

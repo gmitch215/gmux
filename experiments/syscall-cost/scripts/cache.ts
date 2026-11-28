@@ -14,6 +14,8 @@ import { Machine } from '../../../src/worker/machine/machine.ts';
  * holds answers on its whole generation, one with patch 0029 on the inodes a path crossed.
  * TIMEOUT_MS bounds a command (300000 by default): a cache that answers wrongly can leave the shell
  * waiting on output that never comes. RELATIME=1 remounts / with relatime before the loops.
+ * BUSYBOX=share runs the share build and RECYCLE=<n> sets recycleInstances, as census.ts does (the
+ * mechanism arm). COUNT=1 counts the host's work per phase by wrapping methods; a counted run is not timed.
  * `node --experimental-strip-types experiments/syscall-cost/scripts/cache.ts [iterations]`
  */
 const root = new URL('../../../', import.meta.url).pathname;
@@ -22,8 +24,73 @@ const read = (path: string) => new Uint8Array(readFileSync(path));
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const manifest = JSON.parse(readFileSync(join(kernel, 'manifest.json'), 'utf8'));
 const vmlinux = new WebAssembly.Module(read(process.env.VMLINUX ?? join(kernel, 'vmlinux.wasm')));
-const busybox = new WebAssembly.Module(read(join(kernel, 'busybox.wasm')));
+const busybox = new WebAssembly.Module(
+	read(join(kernel, process.env.BUSYBOX === 'share' ? 'busybox.share.wasm' : 'busybox.wasm'))
+);
 const n = Number(process.argv[2] ?? 100);
+
+// per-phase counts of the host's work: userEnv builds, Suspending hook crossings, statx queries that
+// missed (cold or stale against the kernel's counters), fills, route writes, instances, fork spills
+const counting = process.env.COUNT === '1';
+const lcOnly = process.env.LC_ONLY;
+const probe = {
+	instances: 0,
+	userEnvs: 0,
+	hooks: 0,
+	forkSpills: 0,
+	syncFiles: 0,
+	queries: 0,
+	cold: 0,
+	stale: 0,
+	routeSets: 0
+};
+let watched: unknown = null;
+if (counting) {
+	const P = Machine.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
+	const wrap = (method: string, key: keyof typeof probe) => {
+		const orig = P[method]!;
+		P[method] = function (this: unknown, ...args: unknown[]) {
+			probe[key]++;
+			return orig.apply(this, args);
+		};
+	};
+	wrap('userEnv', 'userEnvs');
+	wrap('syscallHook', 'hooks');
+	wrap('forkSpill', 'forkSpills');
+	wrap('syncFile', 'syncFiles');
+	const statxQuery = P.statxQuery!;
+	P.statxQuery = function (this: any, me: unknown, args: number[]) {
+		const q = statxQuery.call(this, me, args) as any;
+		if (q) {
+			probe.queries++;
+			const held = this.fsCache.get(q.hash);
+			if (!held) probe.cold++;
+			else if (
+				!(held.guards?.length
+					? this.fsCounter(-1) === held.gen &&
+						held.guards.every(([i, v]: [number, number]) => this.fsCounter(i) === v)
+					: held.gen === q.gen)
+			)
+				probe.stale++;
+		}
+		return q;
+	};
+	const Instance = WebAssembly.Instance;
+	WebAssembly.Instance = class extends Instance {
+		constructor(module: WebAssembly.Module, imports?: WebAssembly.Imports) {
+			super(module, imports);
+			probe.instances++;
+		}
+	} as typeof WebAssembly.Instance;
+	const value = Object.getOwnPropertyDescriptor(WebAssembly.Global.prototype, 'value')!;
+	Object.defineProperty(WebAssembly.Global.prototype, 'value', {
+		...value,
+		set(this: WebAssembly.Global, v: number) {
+			if (this === watched) probe.routeSets++;
+			value.set!.call(this, v);
+		}
+	});
+}
 
 // ls -l and stat print times, so the script pins them with touch -d first
 const MUTATIONS = [
@@ -126,8 +193,12 @@ async function session(syscallCache: boolean | 'verify', directFill = false) {
 		syscallCache,
 		directFill,
 		runtime: hostRuntime(),
+		...(process.env.RECYCLE === undefined
+			? {}
+			: { recycleInstances: Number(process.env.RECYCLE) }),
 		write: (text) => (output += text)
 	});
+	if (counting) watched = (machine as unknown as { route: unknown }).route;
 	const run = async (until: () => boolean) => {
 		const t = Date.now();
 		await machine.run(
@@ -170,10 +241,14 @@ async function session(syscallCache: boolean | 'verify', directFill = false) {
 	// a timed loop of n iterations with the counters it moved
 	const timed = async (cmd: string, marker: string) => {
 		const c0 = count();
+		const p0 = { ...probe };
 		const t0 = performance.now();
 		await command(cmd, marker);
 		const ms = performance.now() - t0;
-		return { ms: Math.round(ms), us: +((ms * 1000) / n).toFixed(1), ...since(c0) };
+		const host = counting
+			? { probe: Object.fromEntries(Object.entries(probe).map(([k, v]) => [k, v - p0[k as keyof typeof probe]])) }
+			: {};
+		return { ms: Math.round(ms), us: +((ms * 1000) / n).toFixed(1), ...since(c0), ...host };
 	};
 	await run(() => output.includes('# '));
 	// the initramfs is mounted with no relatime, so every read stores an atime once per clock tick
@@ -187,6 +262,7 @@ async function session(syscallCache: boolean | 'verify', directFill = false) {
 		`i=0; while [ $i -lt ${n} ]; do echo x > /tmp/conf$i.c; stat -c %n $P > /dev/null 2>&1; rm -f /tmp/conf$i.c; i=$((i+1)); done`,
 		'@@C'
 	);
+	if (lcOnly) return { loop, churn, retained: [], stats: count(), transcript: '' };
 	let transcript = '';
 	for (const line of MUTATIONS) transcript += await command(line, '@@M');
 	for (const line of USR) transcript += await command(line, '@@U');
@@ -220,6 +296,12 @@ const arm = (mode: boolean | 'verify', direct = false) =>
 		console.log('FAIL statx cache exact');
 		process.exit(1);
 	});
+// LC_ONLY=off or cache runs one arm's loop and churn phases alone (the CPU profile's workload)
+if (lcOnly) {
+	const one = await arm(lcOnly === 'cache');
+	console.log(JSON.stringify({ arm: lcOnly, loop: one.loop, churn: one.churn, stats: one.stats }));
+	process.exit(0);
+}
 // the hook form and the direct form (no unwinding) of the cache, each plain and verified
 const off = await arm(false);
 const on = await arm(true);

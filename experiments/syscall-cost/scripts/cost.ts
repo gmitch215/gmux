@@ -16,6 +16,8 @@ import { Machine } from '../../../src/worker/machine/machine.ts';
  * GMUX_BUILD picks the build, as tests/c/run.ts does. CACHE=1 answers repeated absolute statx from the
  * host (MachineOptions.syscallCache, with a kernel that has patch 0022), CACHE=verify checks it.
  * SPAWN=1 times the process-start calls instead (failing execve, vfork and exit, vfork and exec).
+ * COSTMODE=shell times the calls a shell makes around a child and a redirection (waitid, dup3, close).
+ * EXECCACHE=1 or verify sets MachineOptions.execCache, as the site's machine has it on.
  * `node --experimental-strip-types experiments/syscall-cost/scripts/cost.ts <cost.wasm> [n] [rounds]`
  */
 const root = new URL('../../../', import.meta.url).pathname;
@@ -35,7 +37,9 @@ appendCpio(join(kernel, 'initramfs.bin'), join(work, 'initramfs.cpio'), [
 	`/bin/cost=${plain}`,
 	...(dsyncProgram ? [`/bin/osync=${dsyncProgram}`] : [])
 ]);
-const prefix = dsyncProgram ? 'mkdir -p /data; /bin/osync; rm -f /data/osync; ' : '';
+// NEGATIVE=0|1|2 sets fs.gmux_negative_lookup (kernel patch 0050) before the rounds
+const negative = process.env.NEGATIVE ? `echo ${process.env.NEGATIVE} > /proc/sys/fs/gmux_negative_lookup; ` : '';
+const prefix = negative + (dsyncProgram ? 'mkdir -p /data; /bin/osync; rm -f /data/osync; ' : '');
 
 let output = '';
 let pending = '';
@@ -57,6 +61,7 @@ const machine = new Machine({
 	...(dsyncProgram ? { fileSync: async () => {} } : {}),
 	runtime: hostRuntime(undefined, { core: process.env.CORE !== '0' }),
 	syscallCache: process.env.CACHE === "verify" ? "verify" : process.env.CACHE === "1",
+	execCache: process.env.EXECCACHE === 'verify' ? 'verify' : process.env.EXECCACHE === '1',
 	write: (text) => {
 		const at = performance.now();
 		output += text;
@@ -106,11 +111,12 @@ if (process.env.PROFILE === 'getdents') {
 	process.exit(0);
 }
 const perCall = new Map<string, number[]>();
+const mode = process.env.COSTMODE ?? (process.env.SPAWN ? 'spawn' : '');
 let redo = 0;
 for (let r = 0; r < Number(rounds); r++) {
 	marks.length = 0;
 	const start = output.length;
-	machine.type(`${prefix}cost ${n}${process.env.SPAWN ? ' spawn' : ''}\n`);
+	machine.type(`${prefix}cost ${n}${mode ? ` ${mode}` : ''}\n`);
 	await run(() => output.slice(start).includes('cost done'));
 	// a start where the guest reads its count as 0 times nothing: run the round again
 	if (marks.some(([name, count]) => name !== 'end' && count === 0)) {
@@ -130,7 +136,7 @@ const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[xs.length >> 1]!;
 console.log(
 	JSON.stringify(Object.fromEntries([...perCall].map(([k, v]) => [k, Math.round(median(v))])))
 );
-if (process.env.SPAWN) console.log(JSON.stringify({ rounds: Object.fromEntries(perCall) }));
+if (mode) console.log(JSON.stringify({ rounds: Object.fromEntries(perCall) }));
 console.log(JSON.stringify({ unit: 'host ns per call, median of rounds', crashed: String(machine.crashed) }));
-const { statxHits, statxMisses, statxFills, statxMismatches, writeHooks, flagReads } = machine.stats;
-console.log(JSON.stringify({ statxHits, statxMisses, statxFills, statxMismatches, writeHooks, flagReads }));
+const { statxHits, statxMisses, statxFills, statxMismatches, writeHooks, flagReads, execHits, execMisses, execRefused, execMismatches } = machine.stats;
+console.log(JSON.stringify({ statxHits, statxMisses, statxFills, statxMismatches, writeHooks, flagReads, execHits, execMisses, execRefused, execMismatches }));
