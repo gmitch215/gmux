@@ -116,6 +116,9 @@ lib expat https://github.com/libexpat/libexpat/releases/download/R_2_6_3/expat-2
 lib libffi https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz libffi.tgz libffi.a
 lib libxml2 https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.4.tar.xz libxml2.txz libxml2.a --without-python --without-lzma --with-zlib=$P
 lib jansson https://github.com/akheron/jansson/releases/download/v2.14/jansson-2.14.tar.gz jansson.tgz libjansson.a
+lib utillinux https://mirrors.edge.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.4.tar.xz utillinux.txz libmount.a \
+	--disable-all-programs --enable-libmount --enable-libblkid --disable-nls --disable-bash-completion --without-python \
+	--without-systemd --without-udev --without-ncurses --without-readline --without-libz --disable-asciidoc --disable-poman
 (unpack openssl https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz openssl.tgz \
 	&& { ./Configure linux-generic32 no-asm no-threads no-shared no-tests no-afalgeng no-async no-dso no-secure-memory --prefix=$P --libdir=lib \
 		CC=$CC CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" AR=$AR RANLIB=$RANLIB > $D/logs$ROUND/openssl.configure.log 2>&1 \
@@ -146,9 +149,13 @@ prog jq https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz 
 prog make $GNU/make/make-4.4.1.tar.gz make.tgz make --disable-nls --without-guile --disable-load
 STATIC_ARGS="" prog dash http://gondor.apana.org.au/~herbert/dash/files/dash-0.5.12.tar.gz dash.tgz src/dash
 prog xz https://github.com/tukaani-project/xz/releases/download/v5.6.3/xz-5.6.3.tar.gz xz.tgz src/xz/xz --disable-nls --disable-threads --disable-doc --disable-sandbox
-prog curl https://curl.se/download/curl-8.10.1.tar.gz curl.tgz src/curl --with-mbedtls=$P --without-libpsl --disable-threaded-resolver \
+prog curl https://curl.se/download/curl-8.10.1.tar.gz curl.tgz src/curl --with-openssl=$P --without-libpsl --disable-threaded-resolver \
 	--with-zlib=$P --without-brotli --without-zstd --without-nghttp2 --without-libidn2 --disable-ldap --disable-shared ac_cv_func_socket=yes
-(cd $B/curl/*/tests/server && mk curl-server sws sockfilt && checkwasm curl-sws sws && checkwasm curl-sockfilt sockfilt)
+(cd $B/curl/*/tests/server && mk curl-server sws sockfilt disabled socksd && checkwasm curl-sws sws && checkwasm curl-sockfilt sockfilt \
+	&& checkwasm curl-disabled disabled && checkwasm curl-socksd socksd)
+(unpack stunnel https://www.stunnel.org/downloads/archive/5.x/stunnel-5.75.tar.gz stunnel.tgz \
+	&& echo "0c1ef0ed85240974dccb94fe74fb92d6383474c7c0d10e8796d1f781a3ba5683  $D/src/stunnel.tgz" | sha256sum -c - > /dev/null \
+	&& conf stunnel --disable-shared --enable-static --with-ssl=$P --with-threads=fork --disable-systemd --disable-libwrap --disable-fips && mk stunnel && checkwasm stunnel src/stunnel)
 (unpack lighttpd https://download.lighttpd.net/lighttpd/releases-1.4.x/lighttpd-1.4.76.tar.gz lighttpd.tgz \
 	&& cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=/rig/repo/scripts/wasm/toolchain.cmake -DCMAKE_C_FLAGS="$CFLAGS" \
 		-DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS" -DBUILD_STATIC=ON -DWITH_PCRE2=OFF -DWITH_ZLIB=OFF -DWITH_BZIP=OFF > $D/logs$ROUND/lighttpd.configure.log 2>&1 \
@@ -228,6 +235,7 @@ prog openssh https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.9p1.
 		&& unpack systemd https://github.com/systemd/systemd/archive/refs/tags/v262.tar.gz systemd.tgz \
 		&& patch -p1 -s < $SD/wasm32.patch \
 		&& patch -p1 -s < $SD/fiber-threads.patch \
+		&& patch -p1 -s < $SD/libmount.patch \
 		&& mkdir -p $P/lib/pkgconfig \
 		&& $CC $CFLAGS -c $SD/compat.c -o $B/compat.o && $AR rcs $P/lib/libucontext.a $B/compat.o \
 		&& printf 'Name: libucontext\nDescription: stubs\nVersion: 1.3\nLibs: -L%s -lucontext\n' $P/lib > $P/lib/pkgconfig/libucontext.pc \
@@ -254,7 +262,7 @@ EOF
 	meson setup $B/systemd-build --cross-file $B/systemd.cross --prefix=/usr --buildtype=plain --default-library=static \
 		-Dlibc=musl -Dmode=release -Dbuild-static=true -Dsystemd-multicall-binary=true --prefer-static -Dtests=true \
 		-Dman=disabled -Dhtml=disabled -Dtranslations=false -Dbootloader=disabled -Defi=false -Dukify=disabled \
-		-Dbpf-framework=disabled -Dlibmount=disabled -Dpam=disabled -Dseccomp=disabled -Dselinux=disabled \
+		-Dbpf-framework=disabled -Dlibmount=enabled -Dblkid=disabled -Dpam=disabled -Dseccomp=disabled -Dselinux=disabled \
 		-Dapparmor=disabled -Daudit=disabled > $D/logs$ROUND/systemd.configure.log 2>&1 || {
 		record systemd configure-failed "$(grep -m1 -E 'ERROR|error' $D/logs$ROUND/systemd.configure.log | cut -c1-160)"
 		exit

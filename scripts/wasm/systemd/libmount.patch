@@ -1,0 +1,85 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1079,7 +1079,7 @@
+ have = libmount.found()
+ conf.set10('HAVE_LIBMOUNT', have)
+ libmount_cflags = declare_dependency(
+-        dependencies : libmount.partial_dependency(includes: true, compile_args: true),
++        dependencies : libmount,
+         compile_args : '-DSYSTEMD_CFLAGS_MARKER_LIBMOUNT',
+ )
+ 
+--- a/src/basic/dlopen-note.h
++++ b/src/basic/dlopen-note.h
+@@ -20,6 +20,11 @@
+ #define _DLOPEN_CHECK_PRIORITY_recommended 1
+ #define _DLOPEN_CHECK_PRIORITY_suggested   1
+ 
++/* a static binary never dlopens, and the note's ELF assembly is not valid wasm assembly, so it emits none */
++#if BUILD_STATIC
++#  define ELF_NOTE_DLOPEN_ANCHORED(feature, description, priority, ...) \
++        assert_cc(_DLOPEN_CHECK_PRIORITY_##priority)
++#else
+ /* Unlike SD_ELF_NOTE_DLOPEN_ANCHORED(), this takes feature and priority without quotation. */
+ #define ELF_NOTE_DLOPEN_ANCHORED(feature, description, priority, ...)   \
+         assert_cc(_DLOPEN_CHECK_PRIORITY_##priority);                   \
+@@ -29,6 +34,7 @@
+                         description,                                    \
+                         STRINGIFY(priority),                            \
+                         __VA_ARGS__)
++#endif
+ 
+ #if HAVE_BZIP2
+ #  define LIBBZ2_NOTE(priority)                                         \
+--- a/src/shared/libmount-util.c
++++ b/src/shared/libmount-util.c
+@@ -148,6 +148,41 @@
+ 
+         LIBMOUNT_NOTE(suggested);
+ 
++#if BUILD_STATIC
++        /* a static binary cannot dlopen libmount.so; the library is linked in */
++        sym_mnt_free_iter = mnt_free_iter;
++        sym_mnt_free_table = mnt_free_table;
++        sym_mnt_fs_get_fs_options = mnt_fs_get_fs_options;
++        sym_mnt_fs_get_fstype = mnt_fs_get_fstype;
++        sym_mnt_fs_get_id = mnt_fs_get_id;
++        sym_mnt_fs_get_option = mnt_fs_get_option;
++        sym_mnt_fs_get_options = mnt_fs_get_options;
++        sym_mnt_fs_get_passno = mnt_fs_get_passno;
++        sym_mnt_fs_get_propagation = mnt_fs_get_propagation;
++        sym_mnt_fs_get_source = mnt_fs_get_source;
++        sym_mnt_fs_get_target = mnt_fs_get_target;
++        sym_mnt_fs_get_vfs_options = mnt_fs_get_vfs_options;
++        sym_mnt_get_builtin_optmap = mnt_get_builtin_optmap;
++        sym_mnt_init_debug = mnt_init_debug;
++        sym_mnt_monitor_enable_kernel = mnt_monitor_enable_kernel;
++        sym_mnt_monitor_enable_userspace = mnt_monitor_enable_userspace;
++        sym_mnt_monitor_get_fd = mnt_monitor_get_fd;
++        sym_mnt_monitor_next_change = mnt_monitor_next_change;
++        sym_mnt_new_iter = mnt_new_iter;
++        sym_mnt_new_monitor = mnt_new_monitor;
++        sym_mnt_new_table = mnt_new_table;
++        sym_mnt_optstr_get_flags = mnt_optstr_get_flags;
++        sym_mnt_table_find_devno = mnt_table_find_devno;
++        sym_mnt_table_find_target = mnt_table_find_target;
++        sym_mnt_table_next_child_fs = mnt_table_next_child_fs;
++        sym_mnt_table_next_fs = mnt_table_next_fs;
++        sym_mnt_table_parse_file = mnt_table_parse_file;
++        sym_mnt_table_parse_mtab = mnt_table_parse_mtab;
++        sym_mnt_table_parse_stream = mnt_table_parse_stream;
++        sym_mnt_table_parse_swaps = mnt_table_parse_swaps;
++        sym_mnt_unref_monitor = mnt_unref_monitor;
++        return 0;
++#else
+         return dlopen_many_sym_or_warn(
+                         &libmount_dl,
+                         "libmount.so.1",
+@@ -183,6 +218,7 @@
+                         DLSYM_ARG(mnt_table_parse_stream),
+                         DLSYM_ARG(mnt_table_parse_swaps),
+                         DLSYM_ARG(mnt_unref_monitor));
++#endif
+ #else
+         return log_full_errno(log_level, SYNTHETIC_ERRNO(EOPNOTSUPP),
+                               "libmount support is not compiled in.");
