@@ -105,10 +105,12 @@ enum
 };
 
     #define ZS_MAX 64
-    /* the most one call to deflate, inflate or inflateSync hands the host at
-     * once, in and out; the entries that cannot be split take up to ZMAX */
-    #define ZCHUNK (1u << 20)
+    /* the most one call to deflate or inflate hands the host at once, in and
+     * out: below it a call is one host call, as native's is (level-0 output
+     * and the stream's state depend on the split); the entries that cannot be
+     * split take up to ZMAX */
     #define ZMAX (64u << 20)
+    #define ZCHUNK (16u << 20)
     /* deflateBound's own arithmetic is 32 bits on a wasm host */
     #define BOUND_EXACT 0x3fffffffull
 
@@ -373,6 +375,10 @@ static int run(
     if (iter > 1 && rc == Z_BUF_ERROR &&
         !(a->op == OP_INFLATE && a->flush == Z_FINISH))
         rc = Z_OK;
+    /* zlib makes a Z_FINISH that is not done Z_BUF_ERROR; a window that ran
+     * with Z_NO_FLUSH did not */
+    if (a->op == OP_INFLATE && a->flush == Z_FINISH && rc == Z_OK)
+        rc = Z_BUF_ERROR;
     st(g, O_NEXT_IN, nin + ci, 8);
     st(g, O_AVAIL_IN, ain - ci, 4);
     st(g, O_NEXT_OUT, nout + co, 8);

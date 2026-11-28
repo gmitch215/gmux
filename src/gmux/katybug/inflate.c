@@ -41,20 +41,29 @@ enum
     CHUNK = 0x40000
 };
 
-/* inflate-sigs.h's row: the distances are from inflate's entry */
+/* inflate-sigs.h's row: the distances are from inflate's entry. The regions are
+ * what inflate reads without calling the guest: the code of the functions it
+ * calls (huft_build and the rest) and the tables it indexes (the length and
+ * distance bases and extra bits, the code length order and the masks), all
+ * compared by value */
 static const struct isig {
     uint32_t len;
     uint64_t head, hash;
     int32_t dfill;
     uint32_t flen;
-    uint64_t fhead, fhash;
+    uint64_t fhash;
     int32_t dflush;
     uint32_t wlen;
-    uint64_t whead, whash;
+    uint64_t whash;
     int32_t dhandler;
     uint32_t hlen;
-    uint64_t hhead, hhash;
+    uint64_t hhash;
     int32_t inptr, insize, inbuf, ifd, window, outcnt, bk, bb;
+    struct {
+        int32_t d;
+        uint32_t len;
+        uint64_t hash;
+    } reg[3];
 } row = {
 #include "inflate-sigs.h"
 };
@@ -216,39 +225,33 @@ static void hi_close(int id) {
 // #endregion
 
 // #region identity
-#define FNV0 0xcbf29ce484222325ull
-static uint64_t fnv(const uint8_t* p, size_t n) {
-    uint64_t h = FNV0;
-    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
-    return h;
-}
-
-/* the code at pc is len bytes whose hash is hash */
-static int is_code(
-    struct kb_cpu* cpu, uint64_t pc, uint32_t len, uint64_t head, uint64_t hash
-) {
-    static uint8_t buf[1100];
-    uint64_t h;
-    if (len > sizeof buf || !kb_read(cpu, pc, &h, 8) || h != head) return 0;
-    return kb_read(cpu, pc, buf, len) && fnv(buf, len) == hash;
-}
-
 static uint64_t entry;
+
+static uint64_t at(int32_t d) {
+    return entry + (uint64_t) (int64_t) d;
+}
+
+/* region i is what the build has */
+static int region_is(struct kb_cpu* cpu, uint64_t pc, int i) {
+    return kb_code_is(
+        cpu, pc + (uint64_t) (int64_t) row.reg[i].d, row.reg[i].len,
+        row.reg[i].hash
+    );
+}
 
 /** 1 when pc is the entry of the inflate of the build inflate-sigs.h describes,
  * with the functions it calls (found by their bytes at their distances) */
 int kb_inflate_at(struct kb_cpu* cpu, uint64_t pc) {
     uint64_t head;
     if (!kb_read(cpu, pc, &head, 8) || head != row.head) return 0;
-    if (!is_code(cpu, pc, row.len, row.head, row.hash) ||
-        !is_code(
-            cpu, pc + (uint64_t) (int64_t) row.dfill, row.flen, row.fhead,
-            row.fhash
+    if (!kb_code_is(cpu, pc, row.len, row.hash) ||
+        !kb_code_is(
+            cpu, pc + (uint64_t) (int64_t) row.dfill, row.flen, row.fhash
         ) ||
-        !is_code(
-            cpu, pc + (uint64_t) (int64_t) row.dflush, row.wlen, row.whead,
-            row.whash
-        ))
+        !kb_code_is(
+            cpu, pc + (uint64_t) (int64_t) row.dflush, row.wlen, row.whash
+        ) ||
+        !region_is(cpu, pc, 0))
         return 0;
     return entry = pc, 1;
 }
@@ -273,16 +276,9 @@ static struct {
     int fills;       /* guest reads made */
     uint8_t* stage;
 } cur;
-static uint64_t serial;
 
 static void die(void) {
-    fprintf(kb_log, "katybug: a host inflate stream lost its state\n");
-    fflush(kb_log);
-    _exit(134);
-}
-
-static uint64_t at(int32_t d) {
-    return entry + (uint64_t) (int64_t) d;
+    kb_die("a host inflate stream lost its state");
 }
 
 static int rd32(struct kb_cpu* cpu, int32_t d, uint32_t* v) {
@@ -298,7 +294,7 @@ static int handlers_ok(struct kb_cpu* cpu) {
     for (int i = 1; i < 65; i++) {
         uint64_t h = cpu->sig[i].handler;
         if (h <= 1 || h == seen) continue;
-        if (!is_code(cpu, h, row.hlen, row.hhead, row.hhash)) return 0;
+        if (!kb_code_is(cpu, h, row.hlen, row.hhash)) return 0;
         seen = h;
     }
     return 1;
@@ -375,32 +371,53 @@ static int resume(struct kb_cpu* cpu, uint64_t* next) {
     return step(cpu, next);
 }
 
-/* the stream at inflate's entry, decoded and checked, or 0 and nothing changed
- */
-static int start(struct kb_cpu* cpu, uint64_t* next) {
-    uint64_t sp = cpu->r[4], ret;
-    uint32_t inptr, insize, ifd, bk;
+/* what admit found and start takes: the call's frame and the file it reads */
+static struct {
+    uint64_t sp, ret;
+    uint32_t inptr, insize, ifd;
+    off_t pos, size;
+} pre;
+static int unavailable;
+
+/** the proof a stream is taken on (none is needed for a call that came back
+ * from the guest's own read or write): everything gzip's inflate would read is
+ * what the build has (the tables again at every stream, the guest may write
+ * them), one thread and only gzip's own signal handlers, no stream of the
+ * guest's own carrying our mark, and an input the host can read ahead */
+int kb_inflate_admit(struct kb_cpu* cpu, int id, int mode) {
+    uint64_t sp = cpu->r[4];
+    uint32_t bk;
     struct stat st;
-    uint8_t* buf = NULL;
-    int id = -1;
-    static int unavailable;
+    (void) id, (void) mode;
+    if (cur.on) return 1;
     if (unavailable || kb_nthreads != 1 || (sp & 15) != 8 ||
-        !kb_read(cpu, sp, &ret, 8) || !kb_can(cpu, sp - 16, 16, KB_W) ||
-        !handlers_ok(cpu) || !rd32(cpu, row.inptr, &inptr) ||
-        !rd32(cpu, row.insize, &insize) || !rd32(cpu, row.ifd, &ifd) ||
-        !rd32(cpu, row.bk, &bk) || inptr > insize || insize > INBUFSIZ ||
-        !kb_can(cpu, at(row.window), WSIZE, KB_W) ||
-        !kb_can(cpu, at(row.inbuf) + inptr, insize - inptr, KB_R) ||
+        !kb_read(cpu, sp, &pre.ret, 8) || !kb_can(cpu, sp - 16, 16, KB_W) ||
+        !handlers_ok(cpu) || !region_is(cpu, entry, 1) ||
+        !region_is(cpu, entry, 2) || !rd32(cpu, row.inptr, &pre.inptr) ||
+        !rd32(cpu, row.insize, &pre.insize) || !rd32(cpu, row.ifd, &pre.ifd) ||
+        !rd32(cpu, row.bk, &bk) || pre.inptr > pre.insize ||
+        pre.insize > INBUFSIZ || !kb_can(cpu, at(row.window), WSIZE, KB_W) ||
+        !kb_can(cpu, at(row.inbuf) + pre.inptr, pre.insize - pre.inptr, KB_R) ||
         !kb_can(cpu, at(row.outcnt), 4, KB_W) ||
         !kb_can(cpu, at(row.inptr), 4, KB_W) ||
         !kb_can(cpu, at(row.bk), 4, KB_W) || !kb_can(cpu, at(row.bb), 8, KB_W))
         return 0;
     /* a stream that is not ours but wears the mark is a fork child's */
-    if (bk >> 16 == 0x5c5c) die();
-    if (fstat((int) ifd, &st) || !S_ISREG(st.st_mode)) return 0;
-    off_t pos = lseek((int) ifd, 0, SEEK_CUR);
-    if (pos < 0 || pos > st.st_size) return 0;
-    buf = malloc(CHUNK);
+    if (kb_marked(bk)) die();
+    if (fstat((int) pre.ifd, &st) || !S_ISREG(st.st_mode)) return 0;
+    pre.pos = lseek((int) pre.ifd, 0, SEEK_CUR);
+    if (pre.pos < 0 || pre.pos > st.st_size) return 0;
+    return pre.sp = sp, pre.size = st.st_size, 1;
+}
+
+/* the stream at inflate's entry, decoded and checked, or 0 and nothing changed
+ */
+static int start(struct kb_cpu* cpu, uint64_t* next) {
+    uint64_t sp = pre.sp, ret = pre.ret;
+    uint32_t inptr = pre.inptr, insize = pre.insize, ifd = pre.ifd;
+    off_t pos = pre.pos;
+    uint8_t* buf = malloc(CHUNK);
+    int id = -1;
     if (!buf) return 0;
     if (!(cur.stage = malloc(WSIZE))) return free(buf), 0;
     id = hi_open();
@@ -409,7 +426,7 @@ static int start(struct kb_cpu* cpu, uint64_t* next) {
         free(buf), free(cur.stage), cur.stage = NULL;
         return 0;
     }
-    uint64_t fed = 0, rest = (uint64_t) (st.st_size - pos);
+    uint64_t fed = 0, rest = (uint64_t) (pre.size - pos);
     int rc = 0;
     uint64_t first = insize - inptr;
     if (first && (!kb_read(cpu, at(row.inbuf) + inptr, buf, first) ||
@@ -435,7 +452,7 @@ static int start(struct kb_cpu* cpu, uint64_t* next) {
     free(buf);
     cur.on = 1, cur.id = id, cur.sp0 = sp, cur.ret = ret, cur.inptr0 = inptr;
     cur.have = first, cur.base = 0, cur.fills = 0, cur.k = 0, cur.finalized = 0;
-    cur.mark = 0x5c5c0000u + (++serial & 0xffff);
+    cur.mark = kb_mark();
     uint64_t zero = 0;
     if (!wr32(cpu, row.outcnt, 0) || !wr32(cpu, row.bk, (uint32_t) cur.mark) ||
         !kb_write(cpu, at(row.bb), &zero, 8))

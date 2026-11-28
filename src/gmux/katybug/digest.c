@@ -90,55 +90,11 @@ static int wide(int alg) {
     return alg == 4 || alg == 6 || alg == 7;
 }
 
-/* blake2b (RFC 7693): the last block, full or not, waits for the finish */
-static const uint8_t b2sigma[12][16] = {
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-    {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
-    {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
-    {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
-    {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
-    {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
-    {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
-    {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
-    {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
-    {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0},
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-    {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3}
-};
-static const uint64_t b2iv[8] = {0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull,
-                                 0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
-                                 0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
-                                 0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull};
-
-static uint64_t ror(uint64_t x, int n) {
-    return x >> n | x << (64 - n);
-}
-
-    #define B2G(a, b, c, d, x, y)                                              \
-        v[a] += v[b] + (x), v[d] = ror(v[d] ^ v[a], 32), v[c] += v[d],         \
-                            v[b] = ror(v[b] ^ v[c], 24), v[a] += v[b] + (y),   \
-                            v[d] = ror(v[d] ^ v[a], 16), v[c] += v[d],         \
-                            v[b] = ror(v[b] ^ v[c], 63)
-
-/* one block into the state; t->done already counts it */
+/* blake2b (RFC 7693): the last block, full or not, waits for the finish. One
+ * block into the state; t->done already counts it */
 static void b2_compress(struct td* t, const uint8_t* blk, int last) {
-    uint64_t m[16], v[16];
-    for (int i = 0; i < 16; i++) m[i] = ldw(blk + i * 8, 8);
-    for (int i = 0; i < 8; i++) v[i] = t->st.w64[i], v[i + 8] = b2iv[i];
-    v[12] ^= t->done;
-    if (last) v[14] = ~v[14];
-    for (int r = 0; r < 12; r++) {
-        const uint8_t* s = b2sigma[r];
-        B2G(0, 4, 8, 12, m[s[0]], m[s[1]]);
-        B2G(1, 5, 9, 13, m[s[2]], m[s[3]]);
-        B2G(2, 6, 10, 14, m[s[4]], m[s[5]]);
-        B2G(3, 7, 11, 15, m[s[6]], m[s[7]]);
-        B2G(0, 5, 10, 15, m[s[8]], m[s[9]]);
-        B2G(1, 6, 11, 12, m[s[10]], m[s[11]]);
-        B2G(2, 7, 8, 13, m[s[12]], m[s[13]]);
-        B2G(3, 4, 9, 14, m[s[14]], m[s[15]]);
-    }
-    for (int i = 0; i < 8; i++) t->st.w64[i] ^= v[i] ^ v[i + 8];
+    uint64_t c[2] = {t->done, 0}, f[2] = {last ? ~0ull : 0, 0};
+    kb_blake2b_compress(t->st.w64, blk, c, f);
 }
 
 static void b2_update(struct td* t, const uint8_t* p, size_t n) {
@@ -185,6 +141,8 @@ static int hd_new(int alg) {
          0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull}
     };
     if (!kb_digest_ready() || alg < 1 || alg > 7) return -1;
+    /* test only: the host lacks blake2b512 (as Free's node:crypto does) */
+    if (alg == 7 && getenv("KATYBUG_HOSTDIGEST_NOB2")) return -1;
     for (int i = 0; i < 16; i++) {
         if (tds[i]) continue;
         struct td* t = calloc(1, sizeof *t);
@@ -317,10 +275,14 @@ static const struct dsig {
     struct {
         int32_t off;
         uint32_t len;
-    } reg[3];
+    } reg[5];
     /* the update function a stream with no block function calls, 0 if none */
     uint32_t ulen;
     uint64_t uhead, uhash;
+    /* where, from the finish function, the lea of the padding table is, 0 if
+     * the algorithm reads none: the table's bytes are compared at admission and
+     * again at the finish, because the host pads as the standard says */
+    int32_t pad;
 } dsigs[KB_HD_N] = {
 #include "digest-sigs.h"
 };
@@ -423,29 +385,19 @@ static int blockfn(int a) {
                                : a;
 }
 
-#define FNV0 0xcbf29ce484222325ull
-static uint64_t fnv(uint64_t h, const uint8_t* p, size_t n) {
-    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
-    return h;
-}
-
 /** the hash whose finish function starts at pc (its stub and the code the stub
  * reaches match digest-sigs.h), or -1 */
 int kb_digest_at(struct kb_cpu* cpu, uint64_t pc) {
     uint64_t head;
-    uint8_t buf[1024];
     if (!kb_read(cpu, pc, &head, 8)) return -1;
     for (int a = 0; a < KB_HD_N; a++) {
         const struct dsig* s = &dsigs[a];
-        uint64_t h = FNV0;
+        uint64_t h = KB_FNV0;
         int ok = head == s->fhead;
         for (int r = 0; ok && r < s->nreg; r++)
-            ok = s->reg[r].len <= sizeof buf &&
-                 kb_read(
-                     cpu, pc + (uint64_t) (int64_t) s->reg[r].off, buf,
-                     s->reg[r].len
-                 ) &&
-                 (h = fnv(h, buf, s->reg[r].len), 1);
+            ok = kb_fnv_at(
+                cpu, pc + (uint64_t) (int64_t) s->reg[r].off, s->reg[r].len, &h
+            );
         if (ok && h == s->fhash) return a;
     }
     return -1;
@@ -454,30 +406,56 @@ int kb_digest_at(struct kb_cpu* cpu, uint64_t pc) {
 /** the hash whose update function starts at pc, or -1 */
 int kb_digest_update_at(struct kb_cpu* cpu, uint64_t pc) {
     uint64_t head;
-    uint8_t buf[64];
     if (!kb_read(cpu, pc, &head, 8)) return -1;
     for (int a = 0; a < KB_HD_N; a++) {
         const struct dsig* s = &dsigs[a];
-        if (s->ulen && s->ulen <= sizeof buf && head == s->uhead &&
-            kb_read(cpu, pc, buf, s->ulen) &&
-            fnv(FNV0, buf, s->ulen) == s->uhash)
+        if (s->ulen && head == s->uhead &&
+            kb_code_is(cpu, pc, s->ulen, s->uhash))
             return a;
     }
     return -1;
+}
+
+/* the padding table the finish function reads, whose lea is at fin + the row's
+ * pad: *va is its address, 0 for an algorithm that reads none; 0 returned when
+ * the lea is not readable */
+static int pad_find(struct kb_cpu* cpu, int a, uint64_t fin, uint64_t* va) {
+    uint8_t ins[7];
+    int32_t disp;
+    *va = 0;
+    if (!dsigs[a].pad) return 1;
+    uint64_t at = fin + (uint64_t) (int64_t) dsigs[a].pad;
+    if (!kb_read(cpu, at, ins, 7)) return 0;
+    memcpy(&disp, ins + 3, 4);
+    *va = at + 7 + (uint64_t) (int64_t) disp;
+    return 1;
+}
+
+/* the table holds what the standard pads with: 0x80 and zeros. The guest's own
+ * finish would pad with what the table holds; the host pads as the standard
+ * says, so a table that differs is the guest's to run */
+static int pad_ok(struct kb_cpu* cpu, int a, uint64_t va) {
+    uint8_t tab[128];
+    uint32_t n = (uint32_t) algs[a].block;
+    if (!va) return 1;
+    if (!kb_read(cpu, va, tab, n) || tab[0] != 0x80) return 0;
+    for (uint32_t i = 1; i < n; i++)
+        if (tab[i]) return 0;
+    return 1;
 }
 // #endregion
 
 // #region owned
 enum
 {
-    OWNED = KB_HD_ROWS
+    OWNED = 8
 };
 static struct owned {
-    uint64_t ctx, mark;
+    uint64_t ctx, mark, pad; /* pad: the padding table's address, 0 for none */
     int alg, id, lost;
 } owned[OWNED];
+/* bit hid: the host refused that algorithm (hd_new failed) */
 static int nowned, unavailable;
-static uint64_t serial;
 
 static struct owned* find(uint64_t ctx) {
     for (int i = 0; i < nowned; i++)
@@ -491,9 +469,7 @@ static void forget(struct owned* e, int host) {
 }
 
 static void die(void) {
-    fprintf(kb_log, "katybug: a host digest lost its stream\n");
-    fflush(kb_log);
-    _exit(134);
+    kb_die("a host digest lost its stream");
 }
 
 /* the first block call of a stream: ctx is the local of the stream function
@@ -508,7 +484,7 @@ static struct owned* start(struct kb_cpu* cpu, int blk, uint64_t ctx) {
         if (cpu->sig[i].handler > 1) return NULL;
     if (ctx != sp + 8 + s->ctx || !kb_read(cpu, sp, &ret, 8) ||
         s->len > sizeof body || !kb_read(cpu, ret - s->ret, body, s->len) ||
-        fnv(FNV0, body, s->len) != s->hash)
+        kb_fnv(KB_FNV0, body, s->len) != s->hash)
         return NULL;
     /* the finish it will call is one found by its bytes: the generic stream
      * function gets it in r13, the others call it directly. It names the
@@ -521,21 +497,25 @@ static struct owned* start(struct kb_cpu* cpu, int blk, uint64_t ctx) {
         fin = ret - s->ret + s->fin + (uint64_t) (int64_t) rel;
     }
     int a = kb_digest_at(cpu, fin);
-    if (a < 0 || blockfn(a) != blk) return NULL;
+    uint64_t pad = 0;
+    if (a < 0 || blockfn(a) != blk || !pad_find(cpu, a, fin, &pad) ||
+        !pad_ok(cpu, a, pad))
+        return NULL;
     const struct dalg* g = &algs[a];
     if (!kb_read(cpu, ctx, c, (uint64_t) g->buflen + g->lensz)) return NULL;
     for (int i = 0; i < g->nw; i++)
         if (ldw(c + i * g->wsz, g->wsz) != g->iv[i]) return NULL;
     for (int i = g->tot; i < g->buflen + g->lensz; i++)
         if (c[i]) return NULL;
+    if (unavailable >> g->hid & 1) return NULL;
     int id = hd_new(g->hid);
-    if (id <= 0) return unavailable = id < 0, NULL;
-    mark = 0x5c5c0000u + (++serial & 0xffff);
+    if (id <= 0) return unavailable |= (id < 0) << g->hid, NULL;
+    mark = kb_mark();
     if (!kb_write(
             cpu, ctx + (uint64_t) (g->tot + g->wsz), &mark, (uint64_t) g->wsz
         ))
         return hd_drop(id), NULL;
-    owned[nowned] = (struct owned){ctx, mark, a, id, 0};
+    owned[nowned] = (struct owned){ctx, mark, pad, a, id, 0};
     return &owned[nowned++];
 }
 
@@ -558,7 +538,7 @@ static void stale(struct kb_cpu* cpu, int a, uint64_t ctx) {
     if (kb_read(
             cpu, ctx + (uint64_t) (g->tot + g->wsz), &m, (uint64_t) g->wsz
         ) &&
-        m >> 16 == 0x5c5c)
+        kb_marked(m))
         die();
 }
 
@@ -573,7 +553,8 @@ int kb_digest_block(
     if (!e) {
         if (!len) return 0;
         stale(cpu, a, ctx);
-        if (unavailable || !(e = start(cpu, a, ctx))) return 0;
+        if (unavailable >> algs[a].hid & 1 || !(e = start(cpu, a, ctx)))
+            return 0;
     }
     if (e->lost) die();
     if (len & ((uint64_t) algs[a].block - 1) || !kb_can(cpu, buf, len, KB_R))
@@ -596,6 +577,9 @@ int kb_digest_finish(struct kb_cpu* cpu, int a, uint64_t ctx, uint64_t res) {
     if (!e) return stale(cpu, a, ctx), 0;
     if (e->lost) die();
     if (e->alg != a || !marked(cpu, e)) return forget(e, 1), 0;
+    /* the table the guest's padding would read changed after the stream began:
+     * the host has the bytes, so there is no way back to the guest's own */
+    if (!pad_ok(cpu, a, e->pad)) e->lost = 1, die();
     uint64_t left = 0;
     /* blake2b's host digest has every byte already; the others' tail is in the
      * context */
@@ -634,29 +618,48 @@ int kb_digest_update(
     return 1;
 }
 
+/* an open digest as a fork by exec hands it to the child: the child claims the
+ * copy under the ticket (the native test double sends its state in blob) */
+struct drow {
+    uint64_t ctx, mark, pad;
+    int32_t alg, ticket, lost, len;
+    uint8_t blob[256];
+};
+_Static_assert(
+    OWNED * sizeof(struct drow) + 8 <= KB_PRIM_STATE_MAX, "the rows fit"
+);
+
 /** a fork by exec: each open digest's row, with a copy for the child under a
- * ticket; the count */
-int kb_digest_fork(struct kb_digest_row rows[KB_HD_ROWS]) {
+ * ticket; the bytes written */
+int kb_digest_save(uint8_t* out) {
     for (int i = 0; i < nowned; i++) {
-        struct kb_digest_row* r = &rows[i];
-        memset(r, 0, sizeof *r);
-        r->ctx = owned[i].ctx, r->mark = owned[i].mark;
-        r->alg = owned[i].alg, r->lost = owned[i].lost;
-        if (!r->lost &&
-            (r->ticket = hd_fork(owned[i].id, r->blob, &r->len)) <= 0)
-            r->lost = 1;
+        struct drow r = {owned[i].ctx,
+                         owned[i].mark,
+                         owned[i].pad,
+                         owned[i].alg,
+                         0,
+                         owned[i].lost,
+                         0,
+                         {0}};
+        if (!r.lost && (r.ticket = hd_fork(owned[i].id, r.blob, &r.len)) <= 0)
+            r.lost = 1;
+        memcpy(out + i * sizeof r, &r, sizeof r);
     }
-    return nowned;
+    return nowned * (int) sizeof(struct drow);
 }
 
-/** the child's half: the row's digest is the child's if the machine lets it
+/** the child's half: a row's digest is the child's if the machine lets it
  * claim the ticket, else the stream is lost and ends the child where it goes on
  */
-void kb_digest_adopt(const struct kb_digest_row* r) {
-    int id = 0;
-    if (nowned == OWNED || r->alg < 0 || r->alg >= KB_HD_N) return;
-    if (!r->lost) id = hd_claim(r->ticket, r->blob, r->len);
-    owned[nowned++] =
-        (struct owned){r->ctx, r->mark, r->alg, id, r->lost || id <= 0};
+void kb_digest_adopt(const uint8_t* in, int len) {
+    struct drow r;
+    for (int at = 0; at + (int) sizeof r <= len; at += (int) sizeof r) {
+        int id = 0;
+        memcpy(&r, in + at, sizeof r);
+        if (nowned == OWNED || r.alg < 0 || r.alg >= KB_HD_N) return;
+        if (!r.lost) id = hd_claim(r.ticket, r.blob, r.len);
+        owned[nowned++] =
+            (struct owned){r.ctx, r.mark, r.pad, r.alg, id, r.lost || id <= 0};
+    }
 }
 // #endregion

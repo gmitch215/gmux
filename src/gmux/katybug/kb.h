@@ -542,24 +542,21 @@ int kb_digest_block(
     struct kb_cpu* cpu, int alg, uint64_t buf, uint64_t len, uint64_t ctx
 );
 int kb_digest_finish(struct kb_cpu* cpu, int alg, uint64_t ctx, uint64_t res);
-/* an open digest as a fork by exec hands it to the child: the child claims the
- * copy under the ticket (the native test double sends its state in blob) */
-enum
-{
-    KB_HD_ROWS = 8
-};
-struct kb_digest_row {
-    uint64_t ctx, mark;
-    int32_t alg, ticket, lost, len;
-    uint8_t blob[256];
-};
-int kb_digest_fork(struct kb_digest_row rows[KB_HD_ROWS]);
-void kb_digest_adopt(const struct kb_digest_row* row);
+void kb_blake2b_compress(
+    uint64_t h[8], const uint8_t blk[128], const uint64_t t[2],
+    const uint64_t f[2]
+);
+/* a fork by exec hands each open digest to the child as bytes that the child's
+ * adopt claims under a ticket (the native test double sends its state in them)
+ */
+int kb_digest_save(uint8_t* out);
+void kb_digest_adopt(const uint8_t* in, int len);
 /* inflate.c: a gzip member's deflate stream on the host's zlib, found by the
  * bytes of the static GNU gzip's inflate; kb_gzcrc is the crc loop its
  * flush_window carries */
 int kb_inflate_ready(void);
 int kb_inflate_at(struct kb_cpu* cpu, uint64_t pc);
+int kb_inflate_admit(struct kb_cpu* cpu, int id, int mode);
 int kb_inflate(struct kb_cpu* cpu, uint64_t* next);
 int kb_gzcrc(struct kb_cpu* cpu);
 /* thunk.c: library calls found by the name a loaded object imports them under;
@@ -601,9 +598,73 @@ void kb_zs_report(FILE* f);
 int kb_thunk_object(
     struct kb_cpu* cpu, uint64_t pc, uint64_t* lo, uint64_t* hi
 );
+/* prim.c's table: one row for each recognizer, whatever kind it is. identify
+ * says whether the code at pc is this row's (its id in the low byte, its mode
+ * above), by the bytes of the code, the name a loaded object imports it under
+ * or both; admit is the proof a row that keeps state needs before its run
+ * (none for a stateless row); run returns the one convention below. fx is where
+ * a row's state lives, and fork what a guest fork by exec does with it: save
+ * and adopt carry it to the child (KB_FORK_COPY), the child's guest meets the
+ * library's own error (KB_FORK_LOST) or the child ends at its next call
+ * (KB_FORK_ENDS) */
+enum
+{
+    KB_GAVE_UP, /* nothing changed: the guest's own code runs */
+    KB_SKIPPED, /* the same, a decline remembered from an earlier call */
+    KB_RAN,     /* the call is done: *next is where it returns */
+    KB_RAN_ON,  /* registers advanced: the block's own ops run on */
+    KB_RESUMED  /* a call that came back from the guest's own code: *next is set
+                 */
+};
+enum
+{
+    KB_FX_NONE,    /* no state: guest memory only, every range checked first */
+    KB_FX_PROCESS, /* state in this process's memory: a checkpoint keeps it */
+    KB_FX_HOST     /* state in the host: the machine refuses a checkpoint */
+};
+enum
+{
+    KB_FORK_NONE,
+    KB_FORK_COPY,
+    KB_FORK_LOST,
+    KB_FORK_ENDS
+};
+#define KB_ANY_ARCH (-1)
+struct kb_prim_row {
+    const char* name; /* the name KATYBUG_PRIM takes */
+    int8_t arch;      /* KB_X86, KB_A64 or KB_ANY_ARCH */
+    uint8_t fx, fork;
+    int (*identify)(struct kb_cpu* cpu, uint64_t pc, int id);
+    int (*admit)(struct kb_cpu* cpu, int id, int mode);
+    int (*run)(struct kb_cpu* cpu, int id, int mode, uint64_t* next);
+    int (*save)(uint8_t* out);
+    void (*adopt)(const uint8_t* in, int len);
+};
+const struct kb_prim_row* kb_prim_row(int id);
+int kb_prim_rows(void);
+const char* kb_prim_name(int id);
+/* the id of the library entry a loaded object imports under name, or 0 */
+int kb_prim_thunk_id(const char* name);
+/* the most bytes every row's save writes in all, and the child's claim */
+#define KB_PRIM_STATE_MAX 4096
+int kb_prim_save(uint8_t* out);
+void kb_prim_adopt(const uint8_t* in, int len);
 int kb_prim_at(struct kb_cpu* cpu, uint64_t pc);
+/* 1: the call was done and *next is where it returns, 0: the block's own ops
+ * run */
 int kb_prim(struct kb_cpu* cpu, int id, uint64_t* next);
 void kb_prim_report(void);
+/* the identity helpers the recognizers share: FNV-1a over bytes, whether the
+ * len bytes at pc hash to hash, an end that no guest code can catch, and the
+ * mark a stream puts in its state so a copy of it is told from the state it
+ * began as */
+#define KB_FNV0 0xcbf29ce484222325ull
+uint64_t kb_fnv(uint64_t h, const uint8_t* p, size_t n);
+int kb_fnv_at(struct kb_cpu* cpu, uint64_t pc, uint32_t len, uint64_t* h);
+int kb_code_is(struct kb_cpu* cpu, uint64_t pc, uint32_t len, uint64_t hash);
+void kb_die(const char* what);
+uint64_t kb_mark(void);
+int kb_marked(uint64_t m);
 void kb_decode_report(const struct kb_cpu* cpu);
 /* a window for a KB_RESOLVE group: kb_host_ic checks no rights and always
  * keeps its cache (a lifted region's, which is never attached to code on a page

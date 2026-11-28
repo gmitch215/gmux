@@ -15,28 +15,6 @@
 #define MAX_OBJS 32
 #define MAX_SLOTS 128
 
-static const struct {
-    const char* name;
-    int id;
-} wanted[] = {
-    {"strlen", KB_THUNK_STRLEN},
-    {"memcmp", KB_THUNK_MEMCMP},
-    {"strcmp", KB_THUNK_STRCMP},
-    {"memchr", KB_THUNK_MEMCHR},
-    {"memcpy", KB_THUNK_MEMCPY},
-    {"memmove", KB_THUNK_MEMMOVE},
-    {"memset", KB_THUNK_MEMSET},
-    {"exp", KB_THUNK_EXP},
-    {"log", KB_THUNK_LOG},
-    {"pow", KB_THUNK_POW},
-#ifdef KB_ZLIB
-    {"crc32", KB_THUNK_CRC32},
-    {"adler32", KB_THUNK_ADLER32},
-    {"compress2", KB_THUNK_COMPRESS2},
-    {"uncompress", KB_THUNK_UNCOMPRESS},
-#endif
-};
-
 #ifdef KB_ZLIB
 /* entries that hand the library pointers into guest structs or callbacks: a
  * stream cannot be mirrored for an object that imports one */
@@ -78,8 +56,8 @@ static int id_of(
         for (size_t i = 0; i + 1 < sizeof name; i++)
             if (!kb_read(cpu, strtab + off + i, name + i, 1) || !name[i]) break;
     name[sizeof name - 1] = 0;
-    for (size_t i = 0; i < sizeof wanted / sizeof *wanted; i++)
-        if (!strcmp(name, wanted[i].name)) return wanted[i].id;
+    int t = kb_prim_thunk_id(name);
+    if (t) return t;
 #ifdef KB_ZLIB
     for (int i = 0; i < KB_ZS_N; i++)
         if (!strcmp(name, kb_zs_name[i])) return KB_THUNK_ZS + i;

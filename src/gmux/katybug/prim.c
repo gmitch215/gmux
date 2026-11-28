@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "kb.h"
 #include "libm.h"
@@ -49,6 +50,7 @@ enum
                   the hash in the mode */
     P_INFLATE, /* gzip's inflate over a host stream (inflate.c) */
     P_GZCRC,   /* the crc loop of gzip's flush_window (inflate.c) */
+    P_B2,      /* blake2b's update wrapper: the host digest, else k_b2 */
     P_COUNT
 };
 
@@ -118,34 +120,6 @@ static const struct vsig {
      0xf4ed328805ddcb3cull},
 };
 
-static const char* const names[P_COUNT] = {
-    "",
-    "strlen",
-    "memcmp",
-    "strcmp",
-    "memchr",
-    "memcpy",
-    "memmove",
-    "memset",
-    "exp",
-    "log",
-    "pow",
-#ifdef KB_ZLIB
-    "crc32",
-    "adler32",
-    "compress2",
-    "uncompress",
-#endif
-    [P_SHA256] = "sha256",
-    [P_MD5] = "md5",
-    [P_SHA1] = "sha1",
-    [P_SHA512] = "sha512",
-    [P_CKSUM] = "cksum",
-    [P_DIGEST] = "digest",
-    [P_INFLATE] = "inflate",
-    [P_GZCRC] = "gzcrc"
-};
-
 static uint64_t calls[P_COUNT], gave_up[P_COUNT];
 
 static int stream_id(int id) {
@@ -157,40 +131,46 @@ static int stream_id(int id) {
 #endif
 }
 
-static const char* pname(int id) {
-#ifdef KB_ZLIB
-    if (stream_id(id)) return kb_zs_name[id - P_ZS];
-#endif
-    return names[id];
+uint64_t kb_fnv(uint64_t h, const uint8_t* p, size_t n) {
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
 }
 
-/* name is a whole entry of the comma-separated list (a substring match would
- * switch on a name that is part of a listed one) */
-static int listed(const char* list, const char* name) {
-    size_t n = strlen(name);
-    for (const char* p = strstr(list, name); p; p = strstr(p + 1, name))
-        if ((p == list || p[-1] == ',') && (p[n] == ',' || !p[n])) return 1;
-    return 0;
-}
-
-/* bit i: function i runs as a kernel; KATYBUG_PRIM is 0 (none) or a
- * comma-separated list of names, and every function when unset. The libm
- * kernels stay off in a build whose compiler fused a multiply and an add. The
- * stream entries are one switch, "zstream": an init without the rest of its
- * life cycle would leave a stream no entry can serve */
-uint64_t kb_prim_enabled(void) {
-    static uint64_t mask;
-    static int known;
-    if (!known) {
-        const char* e = getenv("KATYBUG_PRIM");
-        known = 1;
-        for (int i = 1; i < P_COUNT; i++)
-            if (!e || listed(e, stream_id(i) ? "zstream" : pname(i)))
-                mask |= 1ull << i;
-        if (!kb_libm_ok())
-            mask &= ~(1ull << P_EXP | 1ull << P_LOG | 1ull << P_POW);
+/* the len bytes at pc, folded into *h (0 when they are not all readable) */
+int kb_fnv_at(struct kb_cpu* cpu, uint64_t pc, uint32_t len, uint64_t* h) {
+    uint8_t buf[1024];
+    for (uint32_t k = 0; k < len; k += sizeof buf) {
+        uint32_t n = len - k < sizeof buf ? len - k : sizeof buf;
+        if (!kb_read(cpu, pc + k, buf, n)) return 0;
+        *h = kb_fnv(*h, buf, n);
     }
-    return mask;
+    return 1;
+}
+
+/* the len bytes at pc hash to hash */
+int kb_code_is(struct kb_cpu* cpu, uint64_t pc, uint32_t len, uint64_t hash) {
+    uint64_t h = KB_FNV0;
+    return kb_fnv_at(cpu, pc, len, &h) && h == hash;
+}
+
+/* a state the host could not give back: the process ends rather than go on
+ * with a wrong one */
+void kb_die(const char* what) {
+    fprintf(kb_log, "katybug: %s\n", what);
+    fflush(kb_log);
+    _exit(134);
+}
+
+/* the high half of a state word a stream marks as its own: a continuing
+ * stream is told from one that began again at the same address, and a mark no
+ * table entry answers for is a copy a fork by exec left */
+uint64_t kb_mark(void) {
+    static uint32_t serial;
+    return 0x5c5c0000u + (++serial & 0xffff);
+}
+
+int kb_marked(uint64_t m) {
+    return m >> 16 == 0x5c5c;
 }
 
 /* the code at pc is s's function, bytes that depend on the program's layout
@@ -211,9 +191,7 @@ static int libm_at(struct kb_cpu* cpu, uint64_t pc, const struct libm_sig* s) {
     for (int k = 0; k < s->nmask; k++)
         for (int b = 0; b < 4; b++)
             buf[s->mask[k].off + b] &= (uint8_t) ~(s->mask[k].mask >> 8 * b);
-    uint64_t f = 0xcbf29ce484222325ull;
-    for (uint32_t k = 0; k < s->len; k++) f = (f ^ buf[k]) * 0x100000001b3ull;
-    return f == s->hash;
+    return kb_fnv(KB_FNV0, buf, s->len) == s->hash;
 }
 
 /* the rule of the memcmp or strcmp whose code is at pc, or -1 when it is not
@@ -223,12 +201,11 @@ static int variant(struct kb_cpu* cpu, uint64_t pc, int id) {
         const struct vsig* s = &vsigs[i];
         if (s->arch != cpu->arch || s->id != id) continue;
         const uint8_t* p = kb_host_x(cpu, pc, s->len);
-        uint64_t head, h = 0xcbf29ce484222325ull;
+        uint64_t head;
         if (!p) continue;
         memcpy(&head, p, 8);
-        for (uint32_t k = 0; k < s->len && head == s->head; k++)
-            h = (h ^ p[k]) * 0x100000001b3ull;
-        if (h == s->hash) return s->mode;
+        if (head == s->head && kb_fnv(KB_FNV0, p, s->len) == s->hash)
+            return s->mode;
     }
     /* x86-64 strcmp variants all return the byte difference */
     return id == P_STRCMP && cpu->arch == KB_X86 ? V_BYTES : -1;
@@ -279,18 +256,27 @@ static int stock_zlib(struct kb_cpu* cpu, uint64_t pc) {
 }
 #endif
 
-/** the function whose entry is pc (1 strlen, 2 memcmp, 3 strcmp, 4 memchr,
- * 8 exp, 9 log, 10 pow in a musl guest or an AArch64 glibc build libm_sigs
- * lists, and the ones thunk.c finds by name) with its result rule in the bits
- * above 8 (for exp, log and pow, how the guest's code was compiled), or 0 */
-int kb_prim_at(struct kb_cpu* cpu, uint64_t pc) {
-    uint64_t on = kb_prim_enabled();
+// #region identify
+/* each identify returns the row's id with its mode above bit 8, or 0 */
+
+/* thunk.c's answer for pc, asked once for all the rows one kb_prim_at tries */
+static struct {
+    int valid, t;
+} memo;
+
+static int thunk_of(struct kb_cpu* cpu, uint64_t pc) {
+    if (!memo.valid) memo.t = kb_thunk_at(cpu, pc), memo.valid = 1;
+    return memo.t;
+}
+
+/* the bytes at pc are a function sigs lists for id */
+static int sig_at(struct kb_cpu* cpu, uint64_t pc, int id) {
     static uint8_t big[16384]; /* sha512's block function is 16,132 bytes */
-    for (size_t i = 0; on && i < sizeof sigs / sizeof *sigs; i++) {
+    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) {
         const struct sig* s = &sigs[i];
-        if (s->arch != cpu->arch || !(on >> s->id & 1)) continue;
+        if (s->arch != cpu->arch || s->id != id) continue;
         const uint8_t* p = kb_host_x(cpu, pc, s->len);
-        uint64_t head, h = 0xcbf29ce484222325ull;
+        uint64_t head;
         if (p)
             memcpy(&head, p, 8);
         else {
@@ -300,39 +286,36 @@ int kb_prim_at(struct kb_cpu* cpu, uint64_t pc) {
                 continue;
             p = big;
         }
-        if (head != s->head) continue;
-        for (uint32_t k = 0; k < s->len; k++) h = (h ^ p[k]) * 0x100000001b3ull;
-        if (h == s->hash) return s->id;
+        if (head == s->head && kb_fnv(KB_FNV0, p, s->len) == s->hash) return 1;
     }
-    if (on >> P_DIGEST & 1 && cpu->arch == KB_X86 && kb_digest_ready()) {
-        int d = kb_digest_at(cpu, pc);
-        if (d >= 0) return P_DIGEST | d << 8;
-        d = kb_digest_update_at(cpu, pc);
-        if (d >= 0) return P_DIGEST | (d | KB_HD_UPDATE) << 8;
-    }
-    if (on >> P_INFLATE & 1 && cpu->arch == KB_X86 && kb_inflate_ready() &&
-        kb_inflate_at(cpu, pc))
-        return P_INFLATE;
-    for (size_t i = 0; on >> P_EXP && i < sizeof libm_sigs / sizeof *libm_sigs;
-         i++) {
-        const struct libm_sig* s = &libm_sigs[i];
-        if (s->arch == cpu->arch && (on >> s->id & 1) && libm_at(cpu, pc, s))
-            return s->id | s->flavor << 8;
-    }
-    int t = on ? kb_thunk_at(cpu, pc) : 0;
+    return 0;
+}
+
+static int id_sig(struct kb_cpu* cpu, uint64_t pc, int id) {
+    return sig_at(cpu, pc, id) ? id : 0;
+}
+
+/* a library entry a loaded object imports under the row's name */
+static int id_thunk(struct kb_cpu* cpu, uint64_t pc, int id) {
+    int t = thunk_of(cpu, pc), ver = 0;
+#ifdef KB_ZLIB
+    if (id == P_ZS ? !stream_id(t) : t != id) return 0;
+#else
+    if (t != id) return 0;
+#endif
     /* a name alone does not say how the guest's libm was compiled, and
      * AArch64 compilers fuse multiplies and adds (glibc's does): only a build
-     * libm_sigs lists runs, found above wherever it is called from */
-    if (t >= P_EXP && t <= P_POW && cpu->arch == KB_A64) t = 0;
-    int ver = 0;
+     * libm_sigs lists runs, found by its bytes wherever it is called from */
+    if (t >= P_EXP && t <= P_POW && cpu->arch == KB_A64) return 0;
 #ifdef KB_ZLIB
-    if (t == P_COMPRESS2 || stream_id(t))
-        ver = stock_zlib(cpu, pc), t = ver ? t : 0;
     /* streams were compared call by call against 1.2.13, 1.3.1 and 1.3.2;
      * 1.2.11 differs at level 0, in deflateBound and in inflateSync */
-    if (stream_id(t) && ver != 2 && ver != 4 && ver != 5) t = 0;
+    if (t == P_COMPRESS2 || stream_id(t)) {
+        ver = stock_zlib(cpu, pc);
+        if (!ver || (stream_id(t) && ver != 2 && ver != 4 && ver != 5))
+            return 0;
+    }
 #endif
-    if (!t || !(on >> t & 1)) return 0;
     if (t == P_MEMCMP || t == P_STRCMP) {
         int m = variant(cpu, pc, t);
         return m < 0 ? 0 : t | (m | V_GUARD) << 8;
@@ -340,6 +323,45 @@ int kb_prim_at(struct kb_cpu* cpu, uint64_t pc) {
     /* a stream entry carries the index of the libz's version in its mode */
     return t | (V_GUARD | (stream_id(t) ? ver - 1 : 0)) << 8;
 }
+
+/* musl's function by its bytes in a static guest, else by name */
+static int id_str(struct kb_cpu* cpu, uint64_t pc, int id) {
+    return sig_at(cpu, pc, id) ? id : id_thunk(cpu, pc, id);
+}
+
+/* exp, log and pow: a build libm_sigs lists (the mode says how it was
+ * compiled), else by name */
+static int id_libm(struct kb_cpu* cpu, uint64_t pc, int id) {
+    for (size_t i = 0; i < sizeof libm_sigs / sizeof *libm_sigs; i++) {
+        const struct libm_sig* s = &libm_sigs[i];
+        if (s->arch == cpu->arch && s->id == id && libm_at(cpu, pc, s))
+            return s->id | s->flavor << 8;
+    }
+    return id_thunk(cpu, pc, id);
+}
+
+static int id_digest(struct kb_cpu* cpu, uint64_t pc, int id) {
+    if (!kb_digest_ready()) return 0;
+    int d = kb_digest_at(cpu, pc);
+    if (d >= 0) return id | d << 8;
+    d = kb_digest_update_at(cpu, pc);
+    if (d == KB_HD_B2 && kb_prim_enabled() >> P_B2 & 1) return 0;
+    return d >= 0 ? id | (d | KB_HD_UPDATE) << 8 : 0;
+}
+
+/* blake2b's update wrapper: the 27 bytes, and the finish stub that follows them
+ * 32 bytes on, whose identity covers the update and compress it calls */
+static int id_b2(struct kb_cpu* cpu, uint64_t pc, int id) {
+    return kb_digest_update_at(cpu, pc) == KB_HD_B2 &&
+                   kb_digest_at(cpu, pc + 32) == KB_HD_B2
+               ? id
+               : 0;
+}
+
+static int id_inflate(struct kb_cpu* cpu, uint64_t pc, int id) {
+    return kb_inflate_ready() && kb_inflate_at(cpu, pc) ? id : 0;
+}
+// #endregion
 
 static uint64_t min3(uint64_t a, uint64_t b, uint64_t c) {
     uint64_t m = a < b ? a : b;
@@ -678,6 +700,46 @@ static int k_block(
     return d ? d > 0 : k_hash(cpu, buf, len, ctx, h);
 }
 
+/* blake2b_update (coreutils 9.5's, under id_b2) over the context at ctx: h, t,
+ * f, the 128-byte buffer and its length, 232 bytes in all (digest.c's layout).
+ * A full block is compressed only once more input follows it, as the guest's
+ * update does, so the input goes through in pieces. Left to the guest, which
+ * then runs where it always did: a context not all writable, a buffer not all
+ * readable, one that overlaps the context, and a length above the buffer. */
+static int k_b2(struct kb_cpu* cpu, uint64_t ctx, uint64_t buf, uint64_t len) {
+    uint8_t c[232], blk[128];
+    uint64_t h[8], t[2], f[2], n;
+    if (!len) return 1;
+    if (!kb_read(cpu, ctx, c, sizeof c) || !kb_can(cpu, ctx, sizeof c, KB_W) ||
+        !reach(cpu, buf, len, KB_R) ||
+        (buf < ctx + sizeof c && ctx < buf + len))
+        return 0;
+    memcpy(h, c, 64), memcpy(t, c + 64, 16), memcpy(f, c + 80, 16);
+    memcpy(blk, c + 96, 128), memcpy(&n, c + 224, 8);
+    if (n > 128) return 0;
+    for (uint64_t off = 0, k; off < len; off += k) {
+        const uint8_t* p = kb_span_r(cpu, buf + off, &k);
+        if (!p) return 0;
+        if (k > len - off) k = len - off;
+        uint64_t m = k, fill = 128 - n;
+        if (m > fill) {
+            memcpy(blk + n, p, fill);
+            t[0] += 128, t[1] += t[0] < 128;
+            kb_blake2b_compress(h, blk, t, f);
+            n = 0, p += fill, m -= fill;
+            while (m > 128) {
+                t[0] += 128, t[1] += t[0] < 128;
+                kb_blake2b_compress(h, p, t, f);
+                p += 128, m -= 128;
+            }
+        }
+        memcpy(blk + n, p, m), n += m;
+    }
+    memcpy(c, h, 64), memcpy(c + 64, t, 16), memcpy(c + 80, f, 16);
+    memcpy(c + 96, blk, 128), memcpy(c + 224, &n, 8);
+    return kb_write(cpu, ctx, c, sizeof c);
+}
+
 /* cksum's loop (coreutils 9.5, the block in sigs): it reads rdx, rcx, rbx
  * (the crc) and r14 (the table), adds 8 to rdx and loops until rdx is rcx;
  * every other register it touches is written before it is read in each
@@ -812,105 +874,358 @@ static int k_libm(struct kb_cpu* cpu, int id, int flavor) {
     return 1;
 }
 
-/** runs function id for the call being made at its entry, and returns to the
- * caller: 1 with *next the caller's pc, or 0 (nothing changed) when a page the
- * function reads is not there and the function's own code should run. The
- * cksum loop is not a call: 2 means its registers were advanced and the
- * block's own ops run on */
-int kb_prim(struct kb_cpu* cpu, int id, uint64_t* next) {
-    int mode = id >> 8 & ~V_GUARD, guard = id >> 8 & V_GUARD;
-    id &= 0xff;
-    if (id == P_CKSUM) {
-        int k = k_cksum(cpu);
-        if (k > 0) return calls[id]++, 2;
-        if (!k) gave_up[id]++;
-        return 0;
-    }
-    if (id == P_GZCRC)
-        return kb_gzcrc(cpu) ? (calls[id]++, 2) : (gave_up[id]++, 0);
-    if (id == P_INFLATE) {
-        /* 2: a stream began, 1: a call came back from the guest's own read or
-         * write of it, 0: not taken */
-        int k = kb_inflate(cpu, next);
-        if (k == 2) calls[id]++;
-        if (!k) gave_up[id]++;
-        return k ? 1 : 0;
-    }
+// #region run
+/* every run returns the convention of kb.h; a call's row reads its arguments
+ * with call_in, writes the result register, and returns with call_out */
+#define RUN(name)                                                              \
+    static int name(                                                           \
+        struct kb_cpu* cpu, int id __attribute__((unused)),                    \
+        int mode __attribute__((unused)),                                      \
+        uint64_t* next __attribute__((unused))                                 \
+    )
+
+struct call {
+    uint64_t a, b, n, ret;
+};
+
+/* the arguments of the call at a function's entry and where it returns; 0
+ * when the word it returns to is not readable */
+static int call_in(struct kb_cpu* cpu, struct call* c) {
+    uint64_t* r = cpu->r;
+    if (cpu->arch == KB_A64)
+        return c->a = r[0], c->b = r[1], c->n = r[2], c->ret = r[30], 1;
+    const uint8_t* sp = kb_host_r(cpu, r[4], 8);
+    if (!sp) return 0;
+    memcpy(&c->ret, sp, 8);
+    return c->a = r[7], c->b = r[6], c->n = r[2], 1;
+}
+
+static int call_out(struct kb_cpu* cpu, const struct call* c, uint64_t* next) {
+    if (cpu->arch == KB_X86) cpu->r[4] += 8;
+    return *next = c->ret, KB_RAN;
+}
+
+/* int results are written as 32 bits, as the compiled code does */
+RUN(r_strlen) {
+    struct call c;
+    uint64_t v;
+    if (!call_in(cpu, &c) || !k_strlen(cpu, c.a, &v)) return KB_GAVE_UP;
+    return cpu->r[0] = v, call_out(cpu, &c, next);
+}
+
+RUN(r_memcmp) {
+    struct call c;
+    uint64_t v;
+    if (!call_in(cpu, &c) ||
+        !k_memcmp(cpu, c.a, c.b, c.n, mode & ~V_GUARD, mode & V_GUARD, &v))
+        return KB_GAVE_UP;
+    return cpu->r[0] = (uint32_t) v, call_out(cpu, &c, next);
+}
+
+/* AArch64 glibc's strcmp subtracts 64 bit registers */
+RUN(r_strcmp) {
+    struct call c;
+    uint64_t v;
+    int m = mode & ~V_GUARD, a64 = m == V_A64_STRCMP;
+    if (!call_in(cpu, &c) ||
+        !(a64 ? k_strcmp_a64(cpu, c.a, c.b, &v)
+              : k_strcmp(cpu, c.a, c.b, mode & V_GUARD, &v)))
+        return KB_GAVE_UP;
+    return cpu->r[0] = a64 ? v : (uint32_t) v, call_out(cpu, &c, next);
+}
+
+RUN(r_memchr) {
+    struct call c;
+    uint64_t v;
+    if (!call_in(cpu, &c) || !k_memchr(cpu, c.a, c.b, c.n, mode & V_GUARD, &v))
+        return KB_GAVE_UP;
+    return cpu->r[0] = v, call_out(cpu, &c, next);
+}
+
+RUN(r_copy) {
+    struct call c;
+    if (!call_in(cpu, &c) || !k_copy(cpu, c.a, c.b, c.n, id == P_MEMMOVE))
+        return KB_GAVE_UP;
+    return cpu->r[0] = c.a, call_out(cpu, &c, next);
+}
+
+RUN(r_memset) {
+    struct call c;
+    if (!call_in(cpu, &c) || !k_memset(cpu, c.a, c.b, c.n)) return KB_GAVE_UP;
+    return cpu->r[0] = c.a, call_out(cpu, &c, next);
+}
+
+/* the result is in xmm0 */
+RUN(r_libm) {
+    struct call c;
+    if (!call_in(cpu, &c) || !k_libm(cpu, id, mode & ~V_GUARD))
+        return KB_GAVE_UP;
+    return call_out(cpu, &c, next);
+}
+
+/* the hash blocks return void */
+RUN(r_block) {
+    struct call c;
+    if (!call_in(cpu, &c)) return KB_GAVE_UP;
+    int ok =
+        id == P_SHA256 ? k_block(cpu, KB_HD_SHA256, c.a, c.b, c.n, &h_sha256)
+        : id == P_MD5  ? k_block(cpu, KB_HD_MD5, c.a, c.b, c.n, &h_md5)
+        : id == P_SHA1 ? k_block(cpu, KB_HD_SHA1, c.a, c.b, c.n, &h_sha1)
+                       : k_block(cpu, KB_HD_SHA512, c.a, c.b, c.n, &h_sha512);
+    return ok ? call_out(cpu, &c, next) : KB_GAVE_UP;
+}
+
+/* the cksum loop and gzip's crc loop are not calls: their registers advance
+ * and the block's own ops run on */
+RUN(r_cksum) {
+    int k = k_cksum(cpu);
+    return k > 0 ? KB_RAN_ON : k ? KB_SKIPPED : KB_GAVE_UP;
+}
+
+RUN(r_gzcrc) {
+    return kb_gzcrc(cpu) ? KB_RAN_ON : KB_GAVE_UP;
+}
+
+/* a finish function sets the result register itself */
+RUN(r_digest) {
+    struct call c;
+    if (!call_in(cpu, &c)) return KB_GAVE_UP;
+    int ok = mode & KB_HD_UPDATE
+                 ? kb_digest_update(cpu, mode & ~KB_HD_UPDATE, c.a, c.b, c.n)
+                 : kb_digest_finish(cpu, mode, c.a, c.b);
+    return ok ? call_out(cpu, &c, next) : KB_GAVE_UP;
+}
+
+/* the update wrapper (ctx, buf, len): with the digest row on, a stream the host
+ * digest holds, or one it can take, goes there; else the kernel. With the row
+ * off nothing may go there: its finish would not run. A host refusal of a
+ * context is lost (-1) and the guest's code runs, as for every other digest */
+RUN(r_b2) {
+    struct call c;
+    if (!call_in(cpu, &c)) return KB_GAVE_UP;
+    int d = kb_prim_enabled() >> P_DIGEST & 1
+                ? kb_digest_block(cpu, KB_HD_B2, c.b, c.n, c.a)
+                : 0;
+    if (d < 0 || (!d && !k_b2(cpu, c.a, c.b, c.n))) return KB_GAVE_UP;
+    return cpu->r[0] = 0, call_out(cpu, &c, next);
+}
+
+/* 2: a stream began, 1: a call came back from the guest's own read or write of
+ * it, 0: not taken */
+RUN(r_inflate) {
+    int k = kb_inflate(cpu, next);
+    return k == 2 ? KB_RAN : k ? KB_RESUMED : KB_GAVE_UP;
+}
+
+#ifdef KB_ZLIB
+/* the sum, or 0 for Z_OK */
+RUN(r_sum) {
+    struct call c;
+    uint64_t v;
+    if (!call_in(cpu, &c) ||
+        !k_sum(cpu, id == P_ADLER32, c.a, c.b, (uint32_t) c.n, &v))
+        return KB_GAVE_UP;
+    return cpu->r[0] = v, call_out(cpu, &c, next);
+}
+
+RUN(r_zlib) {
+    struct call c;
     uint64_t* r = cpu->r;
     int x86 = cpu->arch == KB_X86;
-    uint64_t a = x86 ? r[7] : r[0], b = x86 ? r[6] : r[1], n = r[2], ret, v = 0;
-    if (x86) {
-        const uint8_t* sp = kb_host_r(cpu, r[4], 8);
-        if (!sp) return 0;
-        memcpy(&ret, sp, 8);
-    }
-    else
-        ret = r[30];
-    int ok = 0;
-    switch (id) {
-        case P_MEMCPY: ok = k_copy(cpu, a, b, n, 0), v = a; break;
-        case P_MEMMOVE: ok = k_copy(cpu, a, b, n, 1), v = a; break;
-        case P_MEMSET: ok = k_memset(cpu, a, b, n), v = a; break;
-        case P_STRLEN: ok = k_strlen(cpu, a, &v); break;
-        case P_MEMCMP: ok = k_memcmp(cpu, a, b, n, mode, guard, &v); break;
-        case P_STRCMP:
-            ok = mode == V_A64_STRCMP ? k_strcmp_a64(cpu, a, b, &v)
-                                      : k_strcmp(cpu, a, b, guard, &v);
-            break;
-        case P_MEMCHR: ok = k_memchr(cpu, a, b, n, guard, &v); break;
-        case P_EXP:
-        case P_LOG:
-        case P_POW: ok = k_libm(cpu, id, mode); break;
-        case P_SHA256:
-            ok = k_block(cpu, KB_HD_SHA256, a, b, n, &h_sha256);
-            break;
-        case P_MD5: ok = k_block(cpu, KB_HD_MD5, a, b, n, &h_md5); break;
-        case P_SHA1: ok = k_block(cpu, KB_HD_SHA1, a, b, n, &h_sha1); break;
-        case P_SHA512:
-            ok = k_block(cpu, KB_HD_SHA512, a, b, n, &h_sha512);
-            break;
-        case P_DIGEST:
-            ok = mode & KB_HD_UPDATE
-                     ? kb_digest_update(cpu, mode & ~KB_HD_UPDATE, a, b, n)
-                     : kb_digest_finish(cpu, mode, a, b);
-            break;
-#ifdef KB_ZLIB
-        case P_CRC32:
-        case P_ADLER32:
-            ok = k_sum(cpu, id == P_ADLER32, a, b, (uint32_t) n, &v);
-            break;
-        case P_COMPRESS2:
-        case P_UNCOMPRESS:
-            ok = k_zlib(
-                cpu, id == P_UNCOMPRESS, a, b, n, x86 ? r[1] : r[3],
-                (int) (x86 ? r[8] : r[4])
-            );
-            break;
-        default:
-            if (stream_id(id)) {
-                ok = kb_zs(cpu, id - P_ZS, mode, &v);
-                /* a guest fault: the call's own registers stay as they were */
-                if (ok == 2) return calls[id]++, *next = cpu->pc, 1;
-            }
-#endif
-    }
-    if (!ok) return gave_up[id]++, 0;
-    calls[id]++;
-    /* int results are written as 32 bits, as the compiled code does; AArch64
-     * glibc's strcmp subtracts 64 bit registers */
-    if (id < P_EXP)
-        r[0] = id == P_STRLEN || id == P_MEMCHR || id >= P_MEMCPY ||
-                       mode == V_A64_STRCMP
-                   ? v
-                   : (uint32_t) v;
-#ifdef KB_ZLIB
-    else if (id >= P_CRC32 && id < P_SHA256)
-        r[0] = v; /* the sum, or 0 for Z_OK; the hash blocks return void */
-#endif
-    if (x86) r[4] += 8;
-    *next = ret;
-    return 1;
+    if (!call_in(cpu, &c) || !k_zlib(
+                                 cpu, id == P_UNCOMPRESS, c.a, c.b, c.n,
+                                 x86 ? r[1] : r[3], (int) (x86 ? r[8] : r[4])
+                             ))
+        return KB_GAVE_UP;
+    return r[0] = 0, call_out(cpu, &c, next);
 }
+
+RUN(r_zs) {
+    struct call c;
+    uint64_t v = 0;
+    if (!call_in(cpu, &c)) return KB_GAVE_UP;
+    int ok = kb_zs(cpu, id - P_ZS, mode & ~V_GUARD, &v);
+    /* a guest fault: the call's own registers stay as they were */
+    if (ok == 2) return *next = cpu->pc, KB_RAN;
+    return ok ? (cpu->r[0] = v, call_out(cpu, &c, next)) : KB_GAVE_UP;
+}
+#endif
+// #endregion
+
+// #region table
+/* a row with no state, one that keeps host state, and the fields they share */
+#define PURE(n, arch, ident, run)                                              \
+    {n, arch, KB_FX_NONE, KB_FORK_NONE, ident, NULL, run, NULL, NULL}
+#define HOST(n, fork, ident, admit, run, save, adopt)                          \
+    {n, KB_X86, KB_FX_HOST, fork, ident, admit, run, save, adopt}
+
+static const struct kb_prim_row rows[P_COUNT] = {
+    [P_STRLEN] = PURE("strlen", KB_ANY_ARCH, id_str, r_strlen),
+    [P_MEMCMP] = PURE("memcmp", KB_ANY_ARCH, id_str, r_memcmp),
+    [P_STRCMP] = PURE("strcmp", KB_ANY_ARCH, id_str, r_strcmp),
+    [P_MEMCHR] = PURE("memchr", KB_ANY_ARCH, id_str, r_memchr),
+    [P_MEMCPY] = PURE("memcpy", KB_ANY_ARCH, id_thunk, r_copy),
+    [P_MEMMOVE] = PURE("memmove", KB_ANY_ARCH, id_thunk, r_copy),
+    [P_MEMSET] = PURE("memset", KB_ANY_ARCH, id_thunk, r_memset),
+    [P_EXP] = PURE("exp", KB_ANY_ARCH, id_libm, r_libm),
+    [P_LOG] = PURE("log", KB_ANY_ARCH, id_libm, r_libm),
+    [P_POW] = PURE("pow", KB_ANY_ARCH, id_libm, r_libm),
+#ifdef KB_ZLIB
+    [P_CRC32] = PURE("crc32", KB_ANY_ARCH, id_thunk, r_sum),
+    [P_ADLER32] = PURE("adler32", KB_ANY_ARCH, id_thunk, r_sum),
+    [P_COMPRESS2] = PURE("compress2", KB_ANY_ARCH, id_thunk, r_zlib),
+    [P_UNCOMPRESS] = PURE("uncompress", KB_ANY_ARCH, id_thunk, r_zlib),
+    [P_ZS] =
+        {"zstream", KB_ANY_ARCH, KB_FX_PROCESS, KB_FORK_LOST, id_thunk, NULL,
+         r_zs, NULL, NULL},
+#endif
+    /* the block functions run the block kernel, or the host digest of the
+     * stream they belong to when digest.c proves its context private */
+    [P_SHA256] =
+        HOST("sha256", KB_FORK_COPY, id_sig, NULL, r_block, NULL, NULL),
+    [P_MD5] = HOST("md5", KB_FORK_COPY, id_sig, NULL, r_block, NULL, NULL),
+    [P_SHA1] = HOST("sha1", KB_FORK_COPY, id_sig, NULL, r_block, NULL, NULL),
+    [P_SHA512] =
+        HOST("sha512", KB_FORK_COPY, id_sig, NULL, r_block, NULL, NULL),
+    [P_CKSUM] = PURE("cksum", KB_X86, id_sig, r_cksum),
+    [P_DIGEST] = HOST(
+        "digest", KB_FORK_COPY, id_digest, NULL, r_digest, kb_digest_save,
+        kb_digest_adopt
+    ),
+    [P_INFLATE] = HOST(
+        "inflate", KB_FORK_ENDS, id_inflate, kb_inflate_admit, r_inflate, NULL,
+        NULL
+    ),
+    [P_GZCRC] = PURE("gzcrc", KB_X86, id_sig, r_gzcrc),
+    /* the open digest is saved by the digest row, which owns the whole stream
+     */
+    [P_B2] = HOST("b2", KB_FORK_COPY, id_b2, NULL, r_b2, NULL, NULL)
+};
+
+/* the stream entries share one row */
+static const struct kb_prim_row* rowof(int id) {
+#ifdef KB_ZLIB
+    if (stream_id(id)) return &rows[P_ZS];
+#endif
+    return &rows[id];
+}
+
+const struct kb_prim_row* kb_prim_row(int id) {
+    return id > 0 && id < P_COUNT ? &rows[id] : NULL;
+}
+
+int kb_prim_rows(void) {
+    return P_COUNT;
+}
+
+const char* kb_prim_name(int id) {
+#ifdef KB_ZLIB
+    if (stream_id(id)) return kb_zs_name[id - P_ZS];
+#endif
+    return rows[id].name;
+}
+
+/* the library entries a loaded object imports under a row's name */
+int kb_prim_thunk_id(const char* name) {
+#ifdef KB_ZLIB
+    int last = P_UNCOMPRESS;
+#else
+    int last = P_POW;
+#endif
+    for (int i = 1; i <= last; i++)
+        if (!strcmp(name, rows[i].name)) return i;
+    return 0;
+}
+
+/* name is a whole entry of the comma-separated list (a substring match would
+ * switch on a name that is part of a listed one) */
+static int listed(const char* list, const char* name) {
+    size_t n = strlen(name);
+    for (const char* p = strstr(list, name); p; p = strstr(p + 1, name))
+        if ((p == list || p[-1] == ',') && (p[n] == ',' || !p[n])) return 1;
+    return 0;
+}
+
+/* bit i: row i runs as a kernel; KATYBUG_PRIM is 0 (none) or a
+ * comma-separated list of names, and every row when unset. The libm kernels
+ * stay off in a build whose compiler fused a multiply and an add. The stream
+ * entries are one switch, "zstream": an init without the rest of its life
+ * cycle would leave a stream no entry can serve */
+uint64_t kb_prim_enabled(void) {
+    static uint64_t mask;
+    static int known;
+    if (!known) {
+        const char* e = getenv("KATYBUG_PRIM");
+        known = 1;
+        for (int i = 1; i < P_COUNT; i++)
+            if (!e || listed(e, stream_id(i) ? "zstream" : rows[i].name))
+                mask |= 1ull << i;
+        if (!kb_libm_ok())
+            mask &= ~(1ull << P_EXP | 1ull << P_LOG | 1ull << P_POW);
+    }
+    return mask;
+}
+
+/** the row whose code starts at pc, or 0: its id with its mode above bit 8 (for
+ * strings and exp, log and pow how the guest's code answers or was compiled) */
+int kb_prim_at(struct kb_cpu* cpu, uint64_t pc) {
+    uint64_t on = kb_prim_enabled();
+    memo.valid = 0;
+    for (int i = 1; on && i < P_COUNT; i++) {
+        const struct kb_prim_row* r = &rows[i];
+        if (!(on >> i & 1) || !r->identify ||
+            (r->arch != KB_ANY_ARCH && r->arch != cpu->arch))
+            continue;
+        int v = r->identify(cpu, pc, i);
+        if (v) return v;
+    }
+    return 0;
+}
+
+/** runs the row of id for the call being made at its entry, and returns to the
+ * caller: 1 with *next the caller's pc, or 0 (nothing changed) when a page the
+ * function reads is not there and the function's own code should run. The
+ * cksum and crc loops are not calls: their registers were advanced and the
+ * block's own ops run on */
+int kb_prim(struct kb_cpu* cpu, int id, uint64_t* next) {
+    int mode = id >> 8;
+    id &= 0xff;
+    const struct kb_prim_row* r = rowof(id);
+    int k = r->admit && !r->admit(cpu, id, mode) ? KB_GAVE_UP
+                                                 : r->run(cpu, id, mode, next);
+    if (k == KB_GAVE_UP)
+        gave_up[id]++;
+    else if (k == KB_RAN || k == KB_RAN_ON)
+        calls[id]++;
+    return k == KB_RAN || k == KB_RESUMED;
+}
+
+/* the rows' state a fork by exec hands the child: each row's bytes under its
+ * id and length */
+int kb_prim_save(uint8_t* out) {
+    int n = 0;
+    for (int i = 1; i < P_COUNT; i++) {
+        int32_t id = i, len;
+        if (!rows[i].save || (len = rows[i].save(out + n + 8)) <= 0) continue;
+        memcpy(out + n, &id, 4);
+        memcpy(out + n + 4, &len, 4);
+        n += 8 + len;
+    }
+    return n;
+}
+
+void kb_prim_adopt(const uint8_t* in, int len) {
+    for (int at = 0; at + 8 <= len;) {
+        int32_t id, n;
+        memcpy(&id, in + at, 4);
+        memcpy(&n, in + at + 4, 4);
+        if (n < 0 || n > len - at - 8) return;
+        if (id > 0 && id < P_COUNT && rows[id].adopt)
+            rows[id].adopt(in + at + 8, n);
+        at += 8 + n;
+    }
+}
+// #endregion
 
 /** one line: calls run as kernels and those that gave up; appended to
  * KATYBUG_PRIM_LOG when set (coreutils closes stderr), else on the log */
@@ -925,7 +1240,7 @@ void kb_prim_report(void) {
     for (int i = 1; i < P_COUNT; i++)
         if (!stream_id(i) || calls[i] || gave_up[i])
             fprintf(
-                f, " %s %llu (%llu gave up)", pname(i),
+                f, " %s %llu (%llu gave up)", kb_prim_name(i),
                 (unsigned long long) calls[i], (unsigned long long) gave_up[i]
             );
 #ifdef KB_ZLIB

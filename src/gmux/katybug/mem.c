@@ -929,32 +929,41 @@ const uint8_t* kb_buf_r(struct kb_cpu* cpu, uint64_t va, uint64_t len) {
     return b;
 }
 
-/** the NUL-terminated guest string at va (at most 4,095 bytes), in place when
- * it sits in one piece and otherwise as a copy that lasts until the syscall
- * ends; NULL when it is not accessible or too long */
+/* Linux's MAX_ARG_STRLEN, the longest a string execve takes (NUL included) */
+#define STR_MAX (128ull << 10)
+
+/** the NUL-terminated guest string at va (at most 131,071 bytes), in place
+ * when it sits in one piece and otherwise as a copy that lasts until the
+ * syscall ends; NULL when it is not accessible or too long */
 char* kb_str(struct kb_cpu* cpu, uint64_t va) {
     uint64_t k;
     const uint8_t* p = kb_span_r(cpu, va, &k);
     if (!p) return NULL;
-    uint64_t lim = k < 4096 ? k : 4096;
+    uint64_t lim = k < STR_MAX ? k : STR_MAX;
     if (memchr(p, 0, lim)) return (char*) p;
-    if (k >= 4096) return NULL;
-    char* s = malloc(4096);
+    if (k >= STR_MAX) return NULL;
+    uint64_t cap = 4096, n = 0;
+    char* s = malloc(cap);
     if (!s) return NULL;
-    uint64_t n = 0;
     for (;;) {
         p = kb_span_r(cpu, va + n, &k);
         if (!p) break;
-        uint64_t take = k < 4096 - n ? k : 4096 - n;
+        uint64_t take = k < STR_MAX - n ? k : STR_MAX - n;
         const uint8_t* z = memchr(p, 0, take);
         if (z) take = (uint64_t) (z - p) + 1;
+        if (n + take > cap) {
+            while (cap < n + take) cap *= 2;
+            char* g = realloc(s, cap);
+            if (!g) break;
+            s = g;
+        }
         memcpy(s + n, p, take);
         n += take;
         if (z) {
             if (keep_str(s)) break;
             return s;
         }
-        if (n >= 4096) break;
+        if (n >= STR_MAX) break;
     }
     free(s);
     return NULL;
@@ -1104,11 +1113,21 @@ int kb_unmap(struct kb_cpu* cpu, uint64_t start, uint64_t len) {
 
 /** mprotect, splitting mappings across the range's ends */
 int kb_protect(struct kb_cpu* cpu, uint64_t start, uint64_t len, int prot) {
-    uint64_t e = (start + len + PAGE - 1) & ~(PAGE - 1);
-    if (split(cpu, start) || split(cpu, e)) return -1;
+    uint64_t e = (start + len + PAGE - 1) & ~(PAGE - 1), stop = e;
+    /* as Linux does, the rights change up to the first unmapped page, then
+     * ENOMEM */
+    for (uint64_t p = start; p < e;) {
+        const struct kb_mapping* m = find(cpu, p);
+        if (!m) {
+            stop = p;
+            break;
+        }
+        p = m->end;
+    }
+    if (split(cpu, start) || split(cpu, stop)) return -1;
     for (int i = 0; i < cpu->nmaps; i++) {
         struct kb_mapping* m = &cpu->maps[i];
-        if (m->start >= start && m->end <= e) {
+        if (m->start >= start && m->end <= stop) {
             if ((m->prot ^ prot) & 4) cpu->codegen++, cpu->hardgen++;
 #ifdef KB_AOT
             /* a block of a page that becomes writable and executable leaves
@@ -1120,7 +1139,7 @@ int kb_protect(struct kb_cpu* cpu, uint64_t start, uint64_t len, int prot) {
         }
     }
     changed(cpu);
-    return 0;
+    return stop < e ? -1 : 0;
 }
 
 uint64_t kb_load(struct kb_cpu* cpu, uint64_t va, int w) {
@@ -1131,10 +1150,9 @@ void kb_store(struct kb_cpu* cpu, uint64_t va, uint64_t v, int w) {
     kb_store_ic(cpu, NULL, va, v, w);
 }
 
-/* what a faulting access of acc reports: x86 gives the first byte it cannot
- * reach (the page it ran into), AArch64 the access's own address */
+/* the first byte of a faulting access the guest cannot reach, on both
+ * architectures */
 static uint64_t fault_at(struct kb_cpu* cpu, uint64_t va, int w, int acc) {
-    if (cpu->arch != KB_X86) return va;
     for (uint64_t at = 0, k; at < (uint64_t) w; at += k) {
         const struct kb_mapping* m = find(cpu, va + at);
         if (!m || !allowed(cpu, m, acc) || !kb_span_r(cpu, va + at, &k))

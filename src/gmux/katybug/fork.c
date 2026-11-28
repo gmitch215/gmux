@@ -32,6 +32,7 @@ extern char** environ;
 static int hint_r = -1, hint_w = -1, hint_out = -1;
 static uint64_t* hints;
 static size_t hint_cap, hint_n;
+static int hint_full;
 static const struct kb_cpu* reporter;
 static uint8_t* packed;
 static size_t packed_len;
@@ -50,12 +51,14 @@ static int hint_has(uint64_t pc) {
 static void hint_add(uint64_t pc) {
     if (!pc || hint_n >= HINTS_MAX) return;
     if (2 * (hint_n + 1) > hint_cap) {
+        if (hint_full) return;
         size_t cap = hint_cap ? 2 * hint_cap : 4096;
         uint64_t* old = hints;
         size_t oldcap = hint_cap;
         hints = calloc(cap, sizeof *hints);
         if (!hints) {
             hints = old;
+            hint_full = 1;
             return;
         }
         hint_cap = cap;
@@ -204,10 +207,9 @@ int64_t kb_fork(struct kb_cpu* cpu) {
         }
     }
     if (!bad) {
-        struct kb_digest_row rows[KB_HD_ROWS];
-        int32_t nrow = kb_digest_fork(rows);
-        bad = put(p[1], &nrow, sizeof nrow) ||
-              put(p[1], rows, sizeof *rows * (size_t) nrow);
+        uint8_t state[KB_PRIM_STATE_MAX];
+        int32_t len = kb_prim_save(state);
+        bad = put(p[1], &len, sizeof len) || put(p[1], state, (size_t) len);
     }
     if (!bad) {
         int32_t out = hint_w;
@@ -283,13 +285,12 @@ int kb_resume(struct kb_cpu* cpu, int fd) {
             if (!piece || get(fd, piece, hi - lo)) return -1;
         }
     }
-    int32_t nrow;
-    struct kb_digest_row row;
-    if (get(fd, &nrow, sizeof nrow) || nrow < 0 || nrow > KB_HD_ROWS) return -1;
-    for (int i = 0; i < nrow; i++) {
-        if (get(fd, &row, sizeof row)) return -1;
-        kb_digest_adopt(&row);
-    }
+    int32_t len;
+    uint8_t state[KB_PRIM_STATE_MAX];
+    if (get(fd, &len, sizeof len) || len < 0 || len > KB_PRIM_STATE_MAX ||
+        get(fd, state, (size_t) len))
+        return -1;
+    kb_prim_adopt(state, len);
     /* the blocks are a hint: a stream that ends here leaves the child decoding
      */
     int32_t out = -1;
