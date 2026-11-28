@@ -1,0 +1,20 @@
+{
+	"case": "sqlite-recursive-cte",
+	"fixture": "sqlite",
+	"status": "blocked",
+	"partial": false,
+	"reference": "binary",
+	"subjects": ["gmux"],
+	"arms": {
+		"binary": "static x86-64 sqlite3, native; not run in this batch item",
+		"gmux": "module with sqlite lifted under the shipped module build; not run in this batch item"
+	},
+	"commands": {},
+	"inputs": [],
+	"outputs": [],
+	"log": "not run: no timer and no budget left in run 6 (the module item landed on 11-25; the cell is runnable in run 7)",
+	"notes": "Not run. The workload is 1,000,000 rows at scale 10 with equal-output checks against the native binary. Earlier figures for this workload (lifted whole-program 20.12 and 20.36 under V8; interpreted 232.52) are from an earlier run and are not restated here as results.",
+	"arm": "katybug",
+	"blocker": "not run: no timer or budget left in run 6",
+	"owner": "sqlite timing run, not yet scheduled"
+}

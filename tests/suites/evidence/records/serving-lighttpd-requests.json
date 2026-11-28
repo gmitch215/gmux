@@ -1,0 +1,67 @@
+{
+	"case": "lighttpd-requests",
+	"fixture": "serving",
+	"status": "correctness-only",
+	"arm": "census-wasm32",
+	"partial": false,
+	"reference": "native",
+	"subjects": ["gmux"],
+	"commands": {
+		"native": "native.sh with SERVER=lighttpd (lighttpd 1.4.76 static x86-64, mod_staticfile and mod_dirlisting)",
+		"gmux": "serve.ts with MODE=raw against the census lighttpd.wasm, the same six requests"
+	},
+	"inputs": [
+		{
+			"name": "six requests, reply bodies from the served files",
+			"sha256": null,
+			"note": "request files are not hashed in the results file"
+		}
+	],
+	"outputs": [
+		{
+			"name": "GET /1k.txt (1274 bytes)",
+			"sha256": "6ff0ee2c483adb7d6f759fcd295eebd29353f2fd63c750580d6cdd855427c052"
+		},
+		{
+			"name": "GET /nope (404) (311 bytes)",
+			"sha256": "02d28735fab1549aa5d7ec507ad458f0f2af14fe8cd6039f770def785250d92a"
+		},
+		{
+			"name": "HEAD /1k.txt (250 bytes)",
+			"sha256": "65ad4552508ee103dfc57767c0b2e80ded98519f9fef985fbac9dd4aae8677ef"
+		},
+		{
+			"name": "GET /1k.txt, Range 100-199 (397 bytes)",
+			"sha256": "6dc57ee0be865baf5b3bafd855b956ef8f99cc4b1f4dfe25245ee182a631abe1"
+		},
+		{
+			"name": "GET /big.txt (6889149 bytes)",
+			"sha256": "8057c4d7cd0e8472a2be377b0c2725a99023366390768773e97ff055ae367a88"
+		},
+		{
+			"name": "GET /cgi-bin/stream.cgi (served as a static file) (309 bytes)",
+			"sha256": "671c960d7d9f2dcaaa69e6641637c7bfc5b8d2d68af3be1c53051ed10065d74d"
+		}
+	],
+	"environment": {
+		"host": "not recorded",
+		"node": "not recorded",
+		"module_sha256": null,
+		"note": "rebuilt census lighttpd; its hash is not in the readout"
+	},
+	"tallies": {
+		"native": {
+			"replies": 6,
+			"equal": 6
+		},
+		"gmux": {
+			"replies": 6,
+			"equal": 6
+		}
+	},
+	"agree": {
+		"differ": []
+	},
+	"equal": [true, true, true, true, true, true],
+	"notes": "six replies, headers masked only for Date, Last-Modified and ETag; equal to native in all six. Not timed, so no r. Not entered: the BusyBox httpd large-body run (its native body count is 6,888,896 against 6,889,115 in the guest, unreconciled)."
+}

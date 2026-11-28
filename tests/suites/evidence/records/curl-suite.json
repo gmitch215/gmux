@@ -1,0 +1,130 @@
+{
+	"case": "curl-suite",
+	"fixture": "curl",
+	"status": "not-passing",
+	"partial": true,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "curl 8.10.1 + OpenSSL 3.3.2 + stunnel 5.75 built from the census tarballs in the gmux-census container (gcc 9.4), runtests.pl -a over the list, --cpuset-cpus 14,15 --cpus 2 in the timed samples",
+		"gmux": "census round 79 wasm32 programs (curl, perl 5.40.0, stunnel, sws, sockfilt, disabled, socksd) in one machine under node, runtests.pl -a over the same list; the sample wall is the whole node command (module compile, boot, run)"
+	},
+	"commands": {
+		"list": "native runtests.pl -a -c ../src/curl !FTP !FTPS !SFTP !SCP !POP3 !IMAP !SMTP !TFTP !RTSP !MQTT !DICT !SMB !TELNET !HTTP/2 !HTTP/3 !LDAP !GOPHER !WebSockets !NTLM !Kerberos !SSH !libtest; the 761 cases that report OK are the list (the 31 HTTPS cases are a subset)",
+		"gmux": "gen-config.sh all3 cases-all.txt 4096 3000; REPO=$PWD node --no-warnings suite.ts all3.json",
+		"native": "docker run --rm gmux-census bash f1-native-sample.sh cases-all.txt",
+		"driver": "timed.sh full <tag>"
+	},
+	"inputs": [
+		{
+			"name": "cases-all.txt (761 case numbers)",
+			"sha256": "a46aa6c2ad4840c8810f05e846688ab507c109229f53e00ef3046ff406d0800c"
+		},
+		{
+			"name": "HTTPS case list (31 cases, subset)",
+			"sha256": "00e0c1059868a5a5ae469282515bfc2b5e95b3be3ddb84a047396848e5e9d8da"
+		},
+		{
+			"name": "census round 79 curl.wasm",
+			"sha256": "7088027a0ae5c4af077107f5029c0a0c137e2c4aab4dcbe116dfdc3306affd62"
+		},
+		{
+			"name": "census round 79 perl.wasm",
+			"sha256": "89aabb09483566c48d8e14a132231dc3190a3dd311748358f907be27aaa99d55"
+		},
+		{
+			"name": "census round 79 stunnel.wasm",
+			"sha256": "a204ee4d2f58612369592f917b0bd90d846ced55c8e82458db2c5b8efe7d5053"
+		},
+		{
+			"name": "census round 79 curl-sws.wasm",
+			"sha256": "0b520dd6fc4a56de57338c79057435ec1bf1a110b735fb34470db146a889ea66"
+		},
+		{
+			"name": "census round 79 curl-sockfilt.wasm",
+			"sha256": "698b38693bf94b1be2ab187b4f699550e89318cb0c6bafcaa86fd3fae71d4a90"
+		},
+		{
+			"name": "census round 79 curl-disabled.wasm",
+			"sha256": "7ecdfac76335cbb05a691c3b503bea4e9a9f5608f5172ed5658aca2ec96793f9"
+		},
+		{
+			"name": "census round 79 curl-socksd.wasm",
+			"sha256": "c57a1c7e13d679bbe24731ced78288f8b263163fa3082df12b81dce525d5efb2"
+		},
+		{
+			"name": "want-f1-native.txt",
+			"sha256": "4a4408e8b4f3cf0a4ab34ec3589d7e00da9b74f964e1d1eb8b1f2cd565eb4c65"
+		},
+		{
+			"name": "want-f1-gmux.txt",
+			"sha256": "c7d85cb0df33a410b8122cfc75d00513fd768ddf670fba8634d4a22eb864e357"
+		},
+		{
+			"name": "build/kernel/vmlinux.wasm",
+			"sha256": "0e5d4094cf7822581bd0e3c4d4474629d975e2005367ba3ed860c100d55d663e"
+		},
+		{
+			"name": "build/kernel/busybox.wasm",
+			"sha256": "8f970220b87a1598b58e5544aef7056807cff0337752a22624f26d95753195fa"
+		},
+		{
+			"name": "build/kernel/katybug.wasm (on disk; the census wasm32 arms do not run it)",
+			"sha256": "3929bf869ffb86beb1e9c78d2d13f5059a337f4363fb84314452026fe3eea071"
+		},
+		{
+			"name": "build/kernel/manifest.json inputs",
+			"sha256": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, Ubuntu kernel 6.8.0-151-generic, node v26.10.0, gmux-census image 637f6d7fd9b8",
+		"node": "v26.10.0",
+		"module_sha256": "7088027a0ae5c4af077107f5029c0a0c137e2c4aab4dcbe116dfdc3306affd62",
+		"manifest_inputs": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d",
+		"note": "module_sha256 is the census curl.wasm; the katybug module on disk is 3929bf86 and no census wasm32 sample runs it"
+	},
+	"tallies": {
+		"native": {
+			"OK": 761,
+			"FAIL": 0,
+			"SKIP": 0
+		},
+		"gmux": {
+			"OK": 754,
+			"FAIL": 4,
+			"SKIP": 3
+		}
+	},
+	"agree": {
+		"differ": ["241", "1083", "1085", "1119", "1165", "1167", "1544"]
+	},
+	"free": {
+		"status": "not-measured",
+		"note": "F1 on Free is not-run: the deployed worker registers no perl, stunnel or curl module"
+	},
+	"notes": "Local suite only: the 761 cases need no live host, no HTTP/2, FTP or SSH and pass natively; live hosts and HTTP/2 are not in this list. The machine arm passes 754 of 761, fails 1119, 1165, 1167 and 1544 (perl source-check scripts that need more of the curl source tree than the initramfs carries, not yet read for cause) and skips 241 (precheck command error), 1083 (precheck resolve) and 1085 (precheck command error), which native runs. Two untimed machine runs gave identical per-case statuses (no flips). Case 477 hung once natively in a smoke slice under cpuset 14,15 (curl waiting on sws, 17 minutes) and passed in every other run; the timed driver bounds each sample with timeout 1500. TIMEOUT and LOST are counted as failures and the whole-suite ratio is the recorded r (assumed; not yet decided). The share of the suite in the perl driver is in the results file. Timed 11-27 on paisley-park, cpus 14,15 (native --cpus 2, machine under taskset), 3 interleaved pairs, every sample labelled quiet above 0.5 (2.23 to 2.86) and no sample at q <= 1.1, so the q <= 1.1 form is empty. Native walls 130.4 to 130.7 s against 138 s for the untimed run at 8 cpus (different load), so the whole-suite wall is bound by runtests.pl waits, not by compute; r near 1.02 says nothing about speed of the programs. Quiet in the record is the larger of the pair. The perl-driver share is unmeasured.",
+	"wall_s": {
+		"native": [130.692, 130.412, 130.538],
+		"gmux": [134.884, 133.451, 132.689]
+	},
+	"quiet": [2.55, 2.55, 2.86],
+	"load": {
+		"native": [2.8200000000000003, 2.525, 3.745],
+		"gmux": [3.275, 3.375, 2.375]
+	},
+	"files": [
+		"timing sweep sample f1-native-1",
+		"timing sweep sample f1-native-2",
+		"timing sweep sample f1-native-3",
+		"timing sweep sample f1-gmux-1",
+		"timing sweep sample f1-gmux-2",
+		"timing sweep sample f1-gmux-3"
+	],
+	"r": {
+		"gmux": {
+			"median": 1.023303070269607
+		}
+	}
+}

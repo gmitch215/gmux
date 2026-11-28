@@ -1,0 +1,45 @@
+{
+	"case": "python-suite",
+	"fixture": "python",
+	"status": "blocked",
+	"partial": false,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"blocker": "the census CPython 3.8.20 carries only its 30 built-in modules (no _struct, _socket, math, zlib, select), so python -m test stops while importing test.support (asyncio, then socket, then _socket)",
+	"owner": "the census CPython build: extension modules need to be built in or loaded",
+	"log": "ModuleNotFoundError: No module named '_socket' (from python -m test test_bisect via test.support, asyncio/base_events.py:23 import socket); python -c 'import struct' stops at struct.py:13 from _struct import *",
+	"inputs": [
+		{
+			"name": "census round 81 python.wasm (ABI 1, 9,040,619 B)",
+			"sha256": "01e1a5a9c228365b1e1c8aa2a4d7735cd55059439fa81a923e00b5456c2248c2"
+		},
+		{
+			"name": "Python-3.8.20.tar.xz",
+			"sha256": "6fb89a7124201c61125c0ab4cf7f6894df339a40c02833bfd28ab4d7691fafb4"
+		},
+		{
+			"name": "build/kernel/vmlinux.wasm",
+			"sha256": "0e5d4094cf7822581bd0e3c4d4474629d975e2005367ba3ed860c100d55d663e"
+		},
+		{
+			"name": "build/kernel/busybox.wasm",
+			"sha256": "8f970220b87a1598b58e5544aef7056807cff0337752a22624f26d95753195fa"
+		},
+		{
+			"name": "build/kernel/katybug.wasm (on disk; the census wasm32 arms do not run it)",
+			"sha256": "3929bf869ffb86beb1e9c78d2d13f5059a337f4363fb84314452026fe3eea071"
+		},
+		{
+			"name": "build/kernel/manifest.json inputs",
+			"sha256": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, Ubuntu kernel 6.8.0-151-generic, node v26.10.0, gmux-census image 637f6d7fd9b8",
+		"node": "v26.10.0",
+		"module_sha256": "01e1a5a9c228365b1e1c8aa2a4d7735cd55059439fa81a923e00b5456c2248c2",
+		"manifest_inputs": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d"
+	},
+	"notes": "CPython starts in a machine and runs code; sys.builtin_module_names matches the native build exactly (30 names). The census python row is built only in rounds 13 to 17 (September, stack ABI 0, refused by the kernel); a rebuild of the python row alone (round 81, 51 s) links at ABI 1. Native control over 12 modules (test_bisect, test_heapq, test_string, test_textwrap, test_fractions, test_json, test_re, test_collections, test_itertools, test_dict, test_list, test_tuple): 12 PASS; the machine runs none of them. No CPython sample was timed."
+}

@@ -1,0 +1,71 @@
+{
+	"case": "sha1sum-d8",
+	"fixture": "coreutils",
+	"status": "correctness-only",
+	"arm": "katybug",
+	"partial": false,
+	"reference": "native",
+	"subjects": ["gmux"],
+	"commands": {
+		"native": "sha1sum over the eight d8 files, one process per file (native x86-64 coreutils)",
+		"gmux": "sha1sum under Katybug with the host digest on (katybug-host.wasm host arm, eight host digests per sample)"
+	},
+	"inputs": [
+		{
+			"name": "eight distinct 64 MiB files (d8)",
+			"sha256": null,
+			"note": "per-file hashes are not in the results file"
+		}
+	],
+	"outputs": [
+		{
+			"name": "sha1sum digest",
+			"sha256": null,
+			"note": "8 hex prefix 9536ee47; full digest not kept"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, cpu 13, node v26.10.0",
+		"node": "v26.10.0",
+		"module_md5": "7ddcbc3d55b69882df89ce8626d881a1",
+		"module_sha256": null,
+		"manifest_inputs": null,
+		"note": "run 5 digest build: md5 of katybug-host.wasm only; sha256 and kernel manifest hash not recorded"
+	},
+	"wall_s": {
+		"native": [0.3967, 0.3976, 0.3978, 0.3972, 0.3967],
+		"gmux": [0.3021, 0.3009, 0.299, 0.2957, 0.2991]
+	},
+	"quiet": [0.26, 0.07, 0.13, 0.12, 0.11],
+	"files": ["run-5 digest timer, sweep A (eight d8 files)"],
+	"equal": [true, true, true, true, true],
+	"r": {
+		"gmux": {
+			"median": 0.7539702546004536
+		}
+	},
+	"memory": {
+		"m_delta": null,
+		"status": "unseparated",
+		"note": "run 5 readout: the machine takes its pages at boot in every run and node RSS spread is 9-16 MiB, so m_delta cannot be separated"
+	},
+	"free": {
+		"status": "fail",
+		"note": "run 4.5 deployed cells, one file per size; host arm above 1.0",
+		"rows": [
+			{
+				"mib": 64,
+				"r": 1.59,
+				"worst": 1.66,
+				"best": 1.47
+			},
+			{
+				"mib": 112,
+				"r": 1.72,
+				"worst": 1.83,
+				"best": 1.29
+			}
+		]
+	},
+	"notes": "every pair at or under 1.0; output equal to native in 5 of 5 samples. run 5 timer recorded a quiet reading per sample and no load average; strict-cell needs one, so the status stays correctness-only."
+}

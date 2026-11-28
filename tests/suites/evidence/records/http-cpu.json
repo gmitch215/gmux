@@ -1,0 +1,20 @@
+{
+	"case": "http-cpu",
+	"fixture": "serving",
+	"status": "blocked",
+	"partial": true,
+	"reference": "native",
+	"subjects": ["machine"],
+	"arms": {
+		"native": "native httpd and lighttpd, rebuilt from the run 6 server item; not run in this batch item",
+		"machine": "lighttpd and httpd under the machine, plain arm only; not run in this batch item"
+	},
+	"commands": {},
+	"inputs": [],
+	"outputs": [],
+	"log": "not run: no timer and no budget left in run 6 (cells httpd-small, httpd-big, lighttpd-small, lighttpd-big; 3 runs each with the native CPU control, and six reply hashes)",
+	"notes": "Not run. The earlier per-request CPU figures (httpd 7.6x and 9.4x; lighttpd 14.1x and 10.9x, from run 5 and smoke runs) are not restated here as results. Status would be correctness-only, partial true, if the reply hashes match.",
+	"arm": "census-wasm32",
+	"blocker": "not run: no timer or budget left in run 6",
+	"owner": "serving CPU timing run, not yet scheduled"
+}

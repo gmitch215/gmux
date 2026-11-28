@@ -1,0 +1,46 @@
+{
+	"case": "gzip-dc-pipe-out",
+	"fixture": "gzip",
+	"status": "correctness-only",
+	"arm": "katybug",
+	"partial": false,
+	"reference": "native",
+	"subjects": ["gmux"],
+	"commands": {
+		"native": "gzip -dc (static x86-64 gzip 1.13), pipe-out case",
+		"gmux": "gzip -dc under Katybug with the host stream on (pipe-out)"
+	},
+	"inputs": [
+		{
+			"name": "gzip 1.13 static x86-64 binary (native reference)",
+			"sha256": "87a0fc3153361f8e07749e118072a8d438d8802236cb927d80b510b62b68adb4"
+		}
+	],
+	"outputs": [
+		{
+			"name": "decompressed stream",
+			"sha256": null,
+			"note": "compared per sample by the driver check, not hashed in the results file"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, cpu 13, node v26.10.0",
+		"node": "v26.10.0",
+		"module_sha256": "832399e370643a985cc80f8f18045ebc6ae0a7e0491273d1254675654ffdf289",
+		"manifest_inputs": null,
+		"note": "module_sha256 is the stage manifest entry for katybug, not the file digest; kernel manifest hash not recorded"
+	},
+	"wall_s": {
+		"native": [0.4259, 0.4156, 0.4114, 0.4281, 0.4468],
+		"gmux": [0.1691, 0.1737, 0.1773, 0.1812, 0.1869]
+	},
+	"quiet": [0.02, 0.1, 0.13, 0.07, 0.04],
+	"files": ["run-5 gzip timer, sweep A"],
+	"equal": [true, true, true, true, true],
+	"r": {
+		"gmux": {
+			"median": 0.41830796777081475
+		}
+	},
+	"notes": "gzip -dc writing to a pipe. every pair at or under 1.0; run 5 timer recorded a quiet reading per sample and no load average; strict-cell needs one, so the status stays correctness-only. output equal to native in 5 of 5 samples."
+}

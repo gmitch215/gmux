@@ -1,0 +1,106 @@
+{
+	"case": "lua-suite",
+	"fixture": "lua",
+	"status": "not-passing",
+	"partial": false,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "Lua 5.4.7 built from lua.tgz in gmux-census with make linux; lua -e _port=true <file> for each of the 32 test files",
+		"gmux": "census round 80 lua.wasm (stack ABI 1), one fresh machine per file (lua-gmux-t.ts), PAGES=2400, BOOTS=3 boot-only machines first"
+	},
+	"commands": {
+		"gmux": "node --no-warnings --experimental-strip-types tests/suites/lua-gmux-t.ts ~/gmux-rig/census/out80/lua.wasm <lua-5.4.7-tests>",
+		"native": "docker run --rm gmux-census bash f5-native-lua.sh",
+		"driver": "timed.sh full <tag>"
+	},
+	"inputs": [
+		{
+			"name": "census round 80 lua.wasm (ABI 1)",
+			"sha256": "3f21b07afd851f6e18d6d5c5d08ab851402c13b1f3032eac28fb820bee17eb0b"
+		},
+		{
+			"name": "lua.tgz (Lua 5.4.7)",
+			"sha256": "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30"
+		},
+		{
+			"name": "lua-tests.tgz",
+			"sha256": "8a4898ffe4c7613c8009327a0722db7a41ef861d526c77c5b46114e59ebf811e"
+		},
+		{
+			"name": "want-lua-native.txt",
+			"sha256": "d95cea038358e818595ceb07197be697082830ce923dd87a981441fe8b61c902"
+		},
+		{
+			"name": "want-lua-gmux.txt",
+			"sha256": "ad043cd11459830e09acdd64f02389075e85120ff593b1dd6e119dba33c8851e"
+		},
+		{
+			"name": "build/kernel/vmlinux.wasm",
+			"sha256": "0e5d4094cf7822581bd0e3c4d4474629d975e2005367ba3ed860c100d55d663e"
+		},
+		{
+			"name": "build/kernel/busybox.wasm",
+			"sha256": "8f970220b87a1598b58e5544aef7056807cff0337752a22624f26d95753195fa"
+		},
+		{
+			"name": "build/kernel/katybug.wasm (on disk; the census wasm32 arms do not run it)",
+			"sha256": "3929bf869ffb86beb1e9c78d2d13f5059a337f4363fb84314452026fe3eea071"
+		},
+		{
+			"name": "build/kernel/manifest.json inputs",
+			"sha256": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, Ubuntu kernel 6.8.0-151-generic, node v26.10.0, gmux-census image 637f6d7fd9b8",
+		"node": "v26.10.0",
+		"module_sha256": "3f21b07afd851f6e18d6d5c5d08ab851402c13b1f3032eac28fb820bee17eb0b",
+		"manifest_inputs": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d"
+	},
+	"tallies": {
+		"native": {
+			"PASS": 30,
+			"FAIL": 2
+		},
+		"gmux": {
+			"PASS": 30,
+			"FAIL": 2
+		}
+	},
+	"agree": {
+		"differ": ["heavy.lua", "literals.lua"]
+	},
+	"free": {
+		"status": "not-measured",
+		"note": "not run: tests/suites/worker registers only busybox and katybug and serves the coreutils initramfs; a deployed Lua runner does not exist yet"
+	},
+	"notes": "Counts are equal (30 PASS, 2 FAIL) and the files differ: native fails big.lua and heavy.lua, the machine fails big.lua and literals.lua (heavy.lua passes in the machine, literals.lua passes natively). The causes were not read. The per-file ms the driver prints is the guest clock and is not used; the sample wall is the whole command. Timed 11-27 on paisley-park, cpus 14,15, 5 interleaved pairs, every sample labelled quiet above 0.5 (1.90 to 3.44), q <= 1.1 form empty. Native wall is 95 to 99 percent heavy.lua (the in-script file times): it grows a string until the 12 GiB docker memory cgroup kills it (kernel log: five oom-kills, one per sample, anon-rss about 12.4 GB, FAIL on each), taking 79 to 385 s (round 5: 83.7 s). The other 31 files take 3.4 to 4.2 s native. So r (0.012 to 0.061) compares a memory-exhaustion run against a machine that fails the allocation early; it is not a speed ratio, and the status does not rest on it.",
+	"wall_s": {
+		"native": [348.658, 360.601, 388.556, 372.428, 83.723],
+		"gmux": [5.008, 4.878, 4.791, 4.986, 5.074]
+	},
+	"quiet": [2.24, 3.03, 2.26, 3.44, 3.04],
+	"load": {
+		"native": [3.71, 3.9299999999999997, 3.355, 3.96, 5.1],
+		"gmux": [4.105, 2.215, 3.76, 3.46, 5.32]
+	},
+	"files": [
+		"timing sweep sample lua-native-1",
+		"timing sweep sample lua-native-2",
+		"timing sweep sample lua-native-3",
+		"timing sweep sample lua-native-4",
+		"timing sweep sample lua-native-5",
+		"timing sweep sample lua-gmux-1",
+		"timing sweep sample lua-gmux-2",
+		"timing sweep sample lua-gmux-3",
+		"timing sweep sample lua-gmux-4",
+		"timing sweep sample lua-gmux-5"
+	],
+	"r": {
+		"gmux": {
+			"median": 0.013527416729293596
+		}
+	}
+}

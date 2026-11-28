@@ -1,0 +1,72 @@
+{
+	"case": "sha224sum-d8",
+	"fixture": "coreutils",
+	"status": "correctness-only",
+	"arm": "katybug",
+	"partial": false,
+	"reference": "native",
+	"subjects": ["gmux"],
+	"commands": {
+		"native": "sha224sum over the eight d8 files, one process per file (native x86-64 coreutils)",
+		"gmux": "sha224sum under Katybug with the host digest on (katybug-host.wasm host arm, eight host digests per sample)"
+	},
+	"inputs": [
+		{
+			"name": "eight distinct 64 MiB files (d8)",
+			"sha256": null,
+			"note": "per-file hashes are not in the results file"
+		}
+	],
+	"outputs": [
+		{
+			"name": "sha224sum digest",
+			"sha256": null,
+			"note": "8 hex prefix 5d0cf8ed; full digest not kept"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, cpu 13, node v26.10.0",
+		"node": "v26.10.0",
+		"module_md5": "7ddcbc3d55b69882df89ce8626d881a1",
+		"module_sha256": null,
+		"manifest_inputs": null,
+		"note": "run 5 digest build: md5 of katybug-host.wasm only; sha256 and kernel manifest hash not recorded"
+	},
+	"wall_s": {
+		"native": [0.7712, 0.7712, 0.772, 0.7705, 0.7698],
+		"gmux": [0.3134, 0.3109, 0.3105, 0.3125, 0.3087]
+	},
+	"quiet": [0.08, 0.07, 0.1, 0.07, 0.07],
+	"files": ["run-5 digest timer, sweep A (eight d8 files)"],
+	"equal": [true, true, true, true, true],
+	"r": {
+		"gmux": {
+			"median": 0.40313796680497926
+		}
+	},
+	"memory": {
+		"m_delta": null,
+		"status": "unseparated",
+		"note": "run 5 readout: the machine takes its pages at boot in every run and node RSS spread is 9-16 MiB, so m_delta cannot be separated"
+	},
+	"free": {
+		"status": "fail",
+		"note": "run 5 deployed cells; the 64 MiB host arm has a sample at 1.02; the 112 MiB control is noisy",
+		"rows": [
+			{
+				"mib": 64,
+				"r": 0.8,
+				"worst": 1.02,
+				"best": 0.65
+			},
+			{
+				"mib": 112,
+				"r": 0.8,
+				"worst": 0.9,
+				"best": 0.53,
+				"note": "control quiet up to 2.0"
+			}
+		]
+	},
+	"notes": "every pair at or under 1.0; output equal to native in 5 of 5 samples. run 5 timer recorded a quiet reading per sample and no load average; strict-cell needs one, so the status stays correctness-only."
+}

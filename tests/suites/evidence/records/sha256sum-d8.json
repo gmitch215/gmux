@@ -1,0 +1,71 @@
+{
+	"case": "sha256sum-d8",
+	"fixture": "coreutils",
+	"status": "correctness-only",
+	"arm": "katybug",
+	"partial": false,
+	"reference": "native",
+	"subjects": ["gmux"],
+	"commands": {
+		"native": "sha256sum over the eight d8 files, one process per file (native x86-64 coreutils)",
+		"gmux": "sha256sum under Katybug with the host digest on (katybug-host.wasm host arm, eight host digests per sample)"
+	},
+	"inputs": [
+		{
+			"name": "eight distinct 64 MiB files (d8)",
+			"sha256": null,
+			"note": "per-file hashes are not in the results file"
+		}
+	],
+	"outputs": [
+		{
+			"name": "sha256sum digest",
+			"sha256": null,
+			"note": "8 hex prefix 77a8cdd7; full digest not kept"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, cpu 13, node v26.10.0",
+		"node": "v26.10.0",
+		"module_md5": "7ddcbc3d55b69882df89ce8626d881a1",
+		"module_sha256": null,
+		"manifest_inputs": null,
+		"note": "run 5 digest build: md5 of katybug-host.wasm only; sha256 and kernel manifest hash not recorded"
+	},
+	"wall_s": {
+		"native": [0.7794, 0.7707, 0.7701, 0.7735, 0.7748],
+		"gmux": [0.3193, 0.3097, 0.315, 0.3122, 0.3131]
+	},
+	"quiet": [0.18, 0.07, 0.33, 0.03, 0.06],
+	"files": ["run-5 digest timer, sweep A (eight d8 files)"],
+	"equal": [true, true, true, true, true],
+	"r": {
+		"gmux": {
+			"median": 0.40410428497676815
+		}
+	},
+	"memory": {
+		"m_delta": null,
+		"status": "unseparated",
+		"note": "run 5 readout: the machine takes its pages at boot in every run and node RSS spread is 9-16 MiB, so m_delta cannot be separated"
+	},
+	"free": {
+		"status": "pass",
+		"note": "run 4.5 deployed cells, one file per size; every host sample at or under 1.0 (not the eight-file set)",
+		"rows": [
+			{
+				"mib": 64,
+				"r": 0.84,
+				"worst": 0.84,
+				"best": 0.83
+			},
+			{
+				"mib": 112,
+				"r": 0.86,
+				"worst": 0.9,
+				"best": 0.71
+			}
+		]
+	},
+	"notes": "every pair at or under 1.0; output equal to native in 5 of 5 samples. run 5 timer recorded a quiet reading per sample and no load average; strict-cell needs one, so the status stays correctness-only."
+}

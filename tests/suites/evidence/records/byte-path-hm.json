@@ -1,0 +1,47 @@
+{
+	"case": "byte-path-hm",
+	"fixture": "byte-path",
+	"status": "correctness-only",
+	"arm": "katybug",
+	"partial": false,
+	"reference": "native",
+	"subjects": ["gmux"],
+	"commands": {
+		"native": "busybox head -c 536870912 /dev/zero | coreutils md5sum (static x86-64 BusyBox 1.36.1, one core)",
+		"gmux": "busybox head -c 536870912 /dev/zero | coreutils md5sum inside the machine (BusyBox wasm, coreutils under Katybug, host digest on for the md5 cell)"
+	},
+	"inputs": [
+		{
+			"name": "/dev/zero",
+			"sha256": null,
+			"note": "device input, not a file"
+		}
+	],
+	"outputs": [
+		{
+			"name": "hm result",
+			"sha256": null,
+			"note": "the driver check compares each sample; the md5 cell digest prefix aa559b4e is not a full hash"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, cpu 13, node v26.10.0",
+		"node": "v26.10.0",
+		"module_sha256": null,
+		"manifest_inputs": null,
+		"note": "katybug-host.wasm hash not recorded in the results file; kernel manifest hash not recorded"
+	},
+	"wall_s": {
+		"native": [1.9573, 1.9565, 1.9521, 1.9974, 1.954],
+		"gmux": [1.4837, 1.4406, 1.4351, 1.4619, 1.8049]
+	},
+	"quiet": [0.05, 0.08, 0.04, 0.13, 0.08],
+	"files": ["run-5 byte-path timer, sweep t1"],
+	"equal": [true, true, true, true, true],
+	"r": {
+		"gmux": {
+			"median": 0.736314847942755
+		}
+	},
+	"notes": "like for like in both arms (same command). every pair at or under 1.0; output equal to native in 5 of 5 samples. run 5 timer recorded a quiet reading per sample and no load average; strict-cell needs one, so the status stays correctness-only."
+}
