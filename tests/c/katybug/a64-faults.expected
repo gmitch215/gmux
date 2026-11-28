@@ -1,0 +1,48 @@
+ld hi-unmapped size 2 off 8191 hits 1 fault 8192 code 1 val 0x0 0x0
+ld hi-none size 2 off 8191 hits 1 fault 8192 code 2 val 0x0 0x0
+ld lo-none size 2 off 8191 hits 1 fault 8191 code 2 val 0x0 0x0
+ld last-unmapped size 2 off 8191 hits 1 fault 8192 code 1 val 0x0 0x0
+ld last-none size 2 off 8191 hits 1 fault 8192 code 2 val 0x0 0x0
+st hi-unmapped size 2 off 8191 hits 1 fault 8192 code 1
+st hi-none size 2 off 8191 hits 1 fault 8192 code 2
+st lo-none size 2 off 8191 hits 1 fault 8191 code 2
+st last-unmapped size 2 off 8191 hits 1 fault 8192 code 1
+st last-none size 2 off 8191 hits 1 fault 8192 code 2
+ld hi-unmapped size 4 off 8190 hits 1 fault 8192 code 1 val 0x0 0x0
+ld hi-none size 4 off 8190 hits 1 fault 8192 code 2 val 0x0 0x0
+ld lo-none size 4 off 8190 hits 1 fault 8190 code 2 val 0x0 0x0
+ld last-unmapped size 4 off 8191 hits 1 fault 8192 code 1 val 0x0 0x0
+ld last-none size 4 off 8191 hits 1 fault 8192 code 2 val 0x0 0x0
+st hi-unmapped size 4 off 8190 hits 1 fault 8192 code 1
+st hi-none size 4 off 8190 hits 1 fault 8192 code 2
+st lo-none size 4 off 8190 hits 1 fault 8190 code 2
+st last-unmapped size 4 off 8191 hits 1 fault 8192 code 1
+st last-none size 4 off 8191 hits 1 fault 8192 code 2
+ld hi-unmapped size 8 off 8188 hits 1 fault 8192 code 1 val 0x0 0x0
+ld hi-none size 8 off 8188 hits 1 fault 8192 code 2 val 0x0 0x0
+ld lo-none size 8 off 8188 hits 1 fault 8188 code 2 val 0x0 0x0
+ld last-unmapped size 8 off 8191 hits 1 fault 8192 code 1 val 0x0 0x0
+ld last-none size 8 off 8191 hits 1 fault 8192 code 2 val 0x0 0x0
+st hi-unmapped size 8 off 8188 hits 1 fault 8192 code 1
+st hi-none size 8 off 8188 hits 1 fault 8192 code 2
+st lo-none size 8 off 8188 hits 1 fault 8188 code 2
+st last-unmapped size 8 off 8191 hits 1 fault 8192 code 1
+st last-none size 8 off 8191 hits 1 fault 8192 code 2
+ld hi-unmapped size 16 off 8184 hits 1 fault 8192 code 1 val 0x0 0x0
+ld hi-none size 16 off 8184 hits 1 fault 8192 code 2 val 0x0 0x0
+ld lo-none size 16 off 8184 hits 1 fault 8184 code 2 val 0x0 0x0
+ld last-unmapped size 16 off 8191 hits 1 fault 8192 code 1 val 0x0 0x0
+ld last-none size 16 off 8191 hits 1 fault 8192 code 2 val 0x0 0x0
+st hi-unmapped size 16 off 8184 hits 1 fault 8192 code 1
+st hi-none size 16 off 8184 hits 1 fault 8192 code 2
+st lo-none size 16 off 8184 hits 1 fault 8184 code 2
+st last-unmapped size 16 off 8191 hits 1 fault 8192 code 1
+st last-none size 16 off 8191 hits 1 fault 8192 code 2
+ld aligned-ok size 2 off 4097 hits 0 val 0x0 0x0
+st aligned-ok size 2 off 4097 hits 0
+ld aligned-ok size 4 off 4097 hits 0 val 0x0 0x0
+st aligned-ok size 4 off 4097 hits 0
+ld aligned-ok size 8 off 4097 hits 0 val 0x0 0x0
+st aligned-ok size 8 off 4097 hits 0
+ld aligned-ok size 16 off 4097 hits 0 val 0x0 0x0
+st aligned-ok size 16 off 4097 hits 0

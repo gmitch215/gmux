@@ -66,3 +66,5 @@ nc -l -p 18080 -e sh -c 'while read -r l; do [ "$l" = "$(printf "\r")" ] && brea
 nc -l -p 18081 -e sh -c 'read -r l; echo "$l" > "$TMPDIR/b"; echo pong' & p=$!; for i in $(seq 300); do bash -c 'exec 3<>/dev/tcp/127.0.0.1/18081 || exit 1; echo ping >&3; cat <&3' 2> /dev/null && break; sleep 0.2; done; wait $p; cat "$TMPDIR/b"
 nc -l -p 18083 -e sh -c 'while read -r l; do [ "$l" = "$(printf "\r")" ] && break; done; printf "HTTP/1.0 200 OK\r\n\r\nbody\n"' & p=$!; for i in $(seq 300); do wget -q -O - http://127.0.0.1:18083/ 2> /dev/null && break; sleep 0.2; done; wait $p
 nc -l -p 18082 -e sh -c 'cat > "$TMPDIR/nc"' & p=$!; for i in $(seq 300); do curl -s -m 5 -T numbers.txt http://127.0.0.1:18082/up > /dev/null; [ $? = 7 ] || break; sleep 0.2; done; wait $p; grep -c . "$TMPDIR/nc"; tail -6 "$TMPDIR/nc"
+yes "$(printf %4096s '')" | head -n2 | uniq | wc -c
+yes "$(printf %100000s '')" | head -n1 | wc -c

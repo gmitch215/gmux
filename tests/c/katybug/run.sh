@@ -65,6 +65,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -DFROM_KERNEL -o "$out/libm-tables" "$here
 "$llvm/clang" --target=aarch64-linux-gnu "${flags[@]}" -mgeneral-regs-only -o "$out/epochs-a64" "$here/epochs.c"
 "$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -Wl,-N -mno-sse -mno-mmx -o "$out/rights-x86" "$here/rights.c"
 "$llvm/clang" --target=aarch64-linux-gnu "${flags[@]}" -Wl,-N -mgeneral-regs-only -o "$out/rights-a64" "$here/rights.c"
+"$llvm/clang" --target=aarch64-linux-gnu "${flags[@]}" -mgeneral-regs-only -o "$out/a64-faults" "$here/a64-faults.c"
 "$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -Wl,-N -mno-sse -mno-mmx -o "$out/region-smc-x86" "$here/x86-region-smc.c"
 "$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -mno-sse -mno-mmx -o "$out/persist-x86" "$here/x86-persist.c"
 "$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -mno-sse -mno-mmx -o "$out/fork-x86" "$here/x86-fork.c"
@@ -303,6 +304,11 @@ for a in x86 a64; do
 		failed=1
 	fi
 done
+# a64-faults.c: AArch64 loads and stores that cross into an unmapped or PROT_NONE page, or start in one; the
+# .expected is native Linux's in Docker linux/arm64 on an Apple core: si_addr is the first byte of the access
+# that lies in the faulting page, so a split access into an unmapped page reports that page's first byte
+check a64-faults "$(cat "$here/a64-faults.expected")" 0 "$out/katybug" "$out/a64-faults"
+check a64-faults-small-pieces "$(cat "$here/a64-faults.expected")" 0 "$out/katybug-4k" "$out/a64-faults"
 # fds.c: guest descriptors are the host's, so katybug's own (its stderr, a directory handle) sit above
 # the guest's range, which ends at the base: the limit reports it, and close, dup2, dup3 and F_DUPFD
 # past it fail; a full table (or a lowered RLIMIT_NOFILE, also in a fork child) refuses new
@@ -466,4 +472,27 @@ for variant in fold slice16; do
 		failed=1
 	fi
 done
+# fork-hints.c includes fork.c with calloc refused; every other source links in (main.c's main renamed)
+hint_objs=()
+for f in "$root"/src/gmux/katybug/*.c; do
+	[ "${f##*/}" = fork.c ] && continue
+	o="$out/hints-${f##*/}.o"
+	defs=
+	[ "${f##*/}" = main.c ] && defs=-Dmain=katybug_main
+	cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -Wall -Wextra -Werror $defs -c "$f" -o "$o"
+	hint_objs+=("$o")
+done
+cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -Wall -Wextra -Werror \
+	-o "$out/fork-hints" "$here/fork-hints.c" "${hint_objs[@]}" -lm -lz
+check fork-hints "fork-hints ok" 0 "$out/fork-hints"
+# prim-rows.c runs every row of prim.c's table on both architectures: a call the row cannot serve gives up and
+# leaves every register and mapped byte as it was, and the table keeps the contract of kb.h
+cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -Wall -Wextra -Werror -I"$root/src/gmux/katybug" \
+	-o "$out/prim-rows" "$here/prim-rows.c" $(ls "$root"/src/gmux/katybug/*.c | grep -v '/main\.c$') -lm -lz
+if "$out/prim-rows" > "$out/prim-rows.out"; then
+	echo "PASS prim-rows ($(grep -c '^PASS' "$out/prim-rows.out") checks)"
+else
+	grep -v '^PASS' "$out/prim-rows.out" || true
+	failed=1
+fi
 exit $failed

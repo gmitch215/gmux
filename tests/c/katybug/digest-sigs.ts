@@ -32,6 +32,8 @@ interface Algorithm {
 	read?: number;
 	/** the update function a stream with no block function calls (its code is hashed too) */
 	update?: number;
+	/** functions the host replaces that the finish stub does not reach: blake2b's compress and its update */
+	extra?: number[];
 }
 
 // found from the callers of each process_block (the K34 rows' functions) in this one build
@@ -76,7 +78,15 @@ const algorithms: Algorithm[] = [
 		read: 0x4a0fe0
 	},
 	// b2sum's stream function calls blake2b's update wrapper for each read and its final directly
-	{ name: 'b2', ctx: 0x10, body: 0x411470, block: 0x4133c0, finish: 0x4133e0, update: 0x4133c0 }
+	{
+		name: 'b2',
+		ctx: 0x10,
+		body: 0x411470,
+		block: 0x4133c0,
+		finish: 0x4133e0,
+		update: 0x4133c0,
+		extra: [0x4115a0, 0x412d30]
+	}
 ];
 
 const listing = execFileSync(join(llvm, 'llvm-objdump'), ['-d', '--no-show-raw-insn', path], {
@@ -149,6 +159,7 @@ for (const a of algorithms) {
 		regions.push([a.conclude, extent(a.conclude)]);
 		regions.push([a.read!, extent(a.read!)]);
 	} else regions.push([a.finish, extent(a.finish)]);
+	for (const s of a.extra ?? []) regions.push([s, extent(s)]);
 	for (const [s, e] of regions) {
 		const last = ins[index.get(e)! - 1];
 		console.error(
@@ -159,14 +170,36 @@ for (const a of algorithms) {
 	const first = bytes(regions[0][0], regions[0][0] + 8);
 	const r = regions
 		.map(([s, e]) => `{${s - a.finish}, ${e - s}}`)
-		.concat(Array(3 - regions.length).fill('{0, 0}'))
+		.concat(Array(5 - regions.length).fill('{0, 0}'))
 		.join(', ');
+	// the padding table: the lea in the finish code whose target is 0x80 and zeros, as long as the block
+	const block = /^(sha512|sha384)$/.test(a.name) ? 128 : 64;
+	const pads = a.extra
+		? []
+		: regions.flatMap(([s, e]) =>
+				ins
+					.filter((x) => x.at >= s && x.at < e)
+					.flatMap((x) => {
+						const m = /^leaq\s.*\(%rip\), %\w+\s+# 0x([0-9a-f]+)/.exec(x.text);
+						if (!m) return [];
+						const target = parseInt(m[1], 16);
+						const t = bytes(target, target + block);
+						const next = ins[index.get(x.at)! + 1].at;
+						return t[0] === 0x80 &&
+							t.subarray(1).every((v) => v === 0) &&
+							next - x.at === 7
+							? [x.at - a.finish]
+							: [];
+					})
+			);
+	if (!a.extra && pads.length !== 1) throw new Error(`${a.name}: ${pads.length} padding tables`);
+	const pad = pads[0] ?? 0;
 	const upd = a.update ? bytes(a.update, extent(a.update)) : Buffer.alloc(8);
 	const u = a.update
 		? `${upd.length}, ${hex(upd.readBigUInt64LE(0))}, ${hex(fnv(upd))}`
 		: '0, 0, 0';
 	rows.push(
-		`{${body.length}, ${hex(body.readBigUInt64LE(0))}, ${hex(fnv(body))}, ${ret - a.body}, ${a.ctx}, ${fin}, ${hex(first.readBigUInt64LE(0))}, ${hex(fnv(whole))}, ${regions.length}, {${r}}, ${u}}, /* ${a.name} */`
+		`{${body.length}, ${hex(body.readBigUInt64LE(0))}, ${hex(fnv(body))}, ${ret - a.body}, ${a.ctx}, ${fin}, ${hex(first.readBigUInt64LE(0))}, ${hex(fnv(whole))}, ${regions.length}, {${r}}, ${u}, ${pad}}, /* ${a.name} */`
 	);
 }
 const here = dirname(fileURLToPath(import.meta.url));

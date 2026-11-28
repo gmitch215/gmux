@@ -250,6 +250,71 @@ static struct src mk(long total, int s0, int s1) {
     return s;
 }
 
+/* blake2b's update wrapper (0x4133c0 in the pinned build) called on contexts
+ * the stream never makes: from the initial state and from random states,
+ * lengths 0 to 300 in pieces of 1, 127, 128, 129, 255 and random sizes. Each
+ * series prints the fold of every call's context hash and the results */
+static uint64_t rng_s;
+static uint64_t rng(void) {
+    rng_s ^= rng_s << 13, rng_s ^= rng_s >> 7, rng_s ^= rng_s << 17;
+    return rng_s;
+}
+
+static uint64_t fnv_ctx(const uint8_t* p, int n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+
+static void b2_direct(void) {
+    typedef long (*upd_fn)(uint8_t*, const uint8_t*, long);
+    static const uint64_t iv[8] = {
+        0x6a09e667f2bdc948ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull,
+        0xa54ff53a5f1d36f1ull, 0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
+        0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull
+    };
+    static const long piece[5] = {1, 127, 128, 129, 255};
+    static uint8_t ctx[232], in[300];
+    upd_fn upd = (upd_fn) 0x4133c0;
+    for (long st = 0; st < 2; st++)
+        for (long n = 0; n <= 300; n++)
+            for (long ci = 0; ci < 6; ci++) {
+                rng_s = 0x9e3779b97f4a7c15ull + (uint64_t) st * 1000003 +
+                        (uint64_t) n * 131 + (uint64_t) ci;
+                for (int i = 0; i < 300; i++) in[i] = (uint8_t) rng();
+                for (int i = 0; i < 232; i++) ctx[i] = st ? (uint8_t) rng() : 0;
+                if (st == 0)
+                    for (int i = 0; i < 64; i++)
+                        ctx[i] = (uint8_t) (iv[i / 8] >> 8 * (i % 8));
+                else {
+                    uint64_t n0 = rng() % 129;
+                    for (int i = 0; i < 8; i++)
+                        ctx[224 + i] = (uint8_t) (n0 >> 8 * i);
+                }
+                uint64_t acc = 0;
+                long rc = 0;
+                for (long pos = 0; pos < n;) {
+                    long k = ci < 5 ? piece[ci] : 1 + (long) (rng() % 200);
+                    if (k > n - pos) k = n - pos;
+                    rc = upd(ctx, in + pos, k);
+                    acc = (acc ^ fnv_ctx(ctx, 232) ^ (uint64_t) rc) *
+                          0x100000001b3ull;
+                    pos += k;
+                }
+                put("b2d ");
+                num(st);
+                put(" ");
+                num(n);
+                put(" ");
+                num(ci);
+                put(" ");
+                hex32((uint32_t) (acc >> 32));
+                hex32((uint32_t) acc);
+                put("\n");
+                flush();
+            }
+}
+
 static int streq(const char* a, const char* b) {
     while (*a && *a == *b) a++, b++;
     return !*a && !*b;
@@ -399,6 +464,8 @@ void stream_main(long* sp) {
         s.act_at = 3, s.act = A_READCTX;
         one("reads the context", &s);
     }
+    else if (streq(scn, "direct"))
+        b2_direct();
     flush();
     sys(NR_EXIT_GROUP, 0, 0, 0);
 }

@@ -20,6 +20,13 @@ rig=gmux-rig/inflate
 if [ -z "${REUSE:-}" ]; then
 	node --experimental-strip-types "$here/inflate-cases.ts" "$out/corpus"
 	cp "$gz" "$out/corpus/gzip"
+	# mutants (table-mutants.ts): a byte of a table inflate reads, or of the code it calls, changed in a copy of gzip.
+	# Native's output for each is the truth, so every arm must print it too (the host decodes as the standard says)
+	node --experimental-strip-types "$here/table-mutants.ts" gzip "$gz" "$out/corpus/mut" 2> /dev/null
+	while read -r file tool what; do
+		# a mutant of the decoder can loop: every arm is stopped at 30 s and must have printed the same by then
+		echo "mutant $what|any|timeout 30 \${G%gzip}mut/$file -dc mut/in.gz" >> "$out/corpus/cases.txt"
+	done < "$out/corpus/mut/list"
 fi
 cp "$here/inflate-run.sh" "$out/corpus/inflate-run.sh"
 rm -rf "$out/off" "$out/kernel" "$out/on" "$out"/corpus/w{off,kernel,on}*
@@ -52,11 +59,17 @@ n=$(cat "$out/native/count")
 i=0
 while IFS='|' read -r name expect cmd; do
 	i=$((i + 1))
-	for arm in ${ARMS:-off kernel on}; do
+	arms=${ARMS:-off kernel on}
+	truth=native
+	# a mutant that crashes natively crashes under katybug with another signal in every arm, so for it the arm with the
+	# kernels off is the truth and the others must equal it
+	case $name in mutant*) for ext in out err rc; do cmp -s "$out/native/$i.$ext" "$out/off/$i.$ext" || truth=off; done ;; esac
+	for arm in $arms; do
+		[ "$arm" = "$truth" ] && continue
 		for ext in out err rc; do
-			cmp -s "$out/native/$i.$ext" "$out/$arm/$i.$ext" || {
-				echo "FAIL $name ($i): $arm differs from native in $ext"
-				diff <(head -c 300 "$out/native/$i.$ext") <(head -c 300 "$out/$arm/$i.$ext") | head -4 || true
+			cmp -s "$out/$truth/$i.$ext" "$out/$arm/$i.$ext" || {
+				echo "FAIL $name ($i): $arm differs from $truth in $ext"
+				diff <(head -c 300 "$out/$truth/$i.$ext") <(head -c 300 "$out/$arm/$i.$ext") | head -4 || true
 				fail=1
 			}
 		done

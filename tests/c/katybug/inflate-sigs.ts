@@ -16,7 +16,6 @@ if (!path || !dbg) {
 	process.exit(2);
 }
 const file = readFileSync(path);
-const TEXT = 0x400000;
 
 const symbols = new Map<string, { at: number; size: number }>();
 for (const line of execFileSync(join(llvm, 'llvm-nm'), ['-S', dbg]).toString().split('\n')) {
@@ -35,7 +34,23 @@ const fnv = (b: Buffer): bigint => {
 	return h;
 };
 const hex = (v: bigint) => `0x${v.toString(16).padStart(16, '0')}ull`;
-const bytes = (start: number, n: number) => file.subarray(start - TEXT, start - TEXT + n);
+// the file offset of a virtual address, through the program headers (the data segment sits at another offset than the code)
+const loads: { offset: number; vaddr: number; filesz: number }[] = [];
+for (let i = 0; i < file.readUInt16LE(0x38); i++) {
+	const ph = file.readBigUInt64LE(0x20) + BigInt(i * file.readUInt16LE(0x36));
+	const at = Number(ph);
+	if (file.readUInt32LE(at) !== 1) continue;
+	loads.push({
+		offset: Number(file.readBigUInt64LE(at + 8)),
+		vaddr: Number(file.readBigUInt64LE(at + 16)),
+		filesz: Number(file.readBigUInt64LE(at + 32))
+	});
+}
+const bytes = (start: number, n: number) => {
+	const l = loads.find((x) => start >= x.vaddr && start + n <= x.vaddr + x.filesz);
+	if (!l) throw new Error(`${start.toString(16)} is not in a loaded segment`);
+	return file.subarray(l.offset + start - l.vaddr, l.offset + start - l.vaddr + n);
+};
 const region = (name: string) => {
 	const s = sym(name);
 	const b = bytes(s.at, s.size);
@@ -49,6 +64,33 @@ const fill = region('fill_inbuf');
 const flush = region('flush_window');
 const handler = region('abort_gzip_signal');
 
+// what inflate reads without calling the guest, as the spans the symbols between two names cover; a span must hold no
+// other symbol, or the row would hash bytes it does not mean to
+const span = (first: string, last: string, end?: number) => {
+	const from = sym(first).at;
+	const to = end ?? sym(last).at + sym(last).size;
+	const names = new Set([first, last]);
+	for (const [name, s] of symbols)
+		if (
+			s.at >= from &&
+			s.at < to &&
+			!names.has(name) &&
+			!/^(inflate_codes|huft_build|inflate_fixed|inflate_dynamic|cplens|cplext|cpdist|cpdext|mask_bits|border)$/.test(
+				name
+			)
+		)
+			throw new Error(`${name} lies in the span from ${first} to ${last}`);
+	const b = bytes(from, to - from);
+	return `{${from - entry}, ${b.length}, ${hex(fnv(b))}}`;
+};
+// the callees, from the first to the byte before inflate; the tables of the length and distance codes; the masks and
+// the order the code lengths come in
+const regions = [
+	span('inflate_codes', 'inflate_dynamic', entry),
+	span('cpdext', 'cplens'),
+	span('mask_bits', 'border')
+].join(', ');
+
 const pattern = Buffer.from('0fb60a4883c20131c148c1e8080fb6c9493304c84839f275e7', 'hex');
 const at = flush.bytes.indexOf(pattern);
 if (at < 0) throw new Error('the crc loop is not in flush_window');
@@ -56,10 +98,11 @@ const crcRow = `{KB_X86, P_GZCRC, ${pattern.length}, ${hex(pattern.readBigUInt64
 
 const row = [
 	`${inflate.len}, ${inflate.head}, ${inflate.hash},`,
-	`${rel('fill_inbuf')}, ${fill.len}, ${fill.head}, ${fill.hash},`,
-	`${rel('flush_window')}, ${flush.len}, ${flush.head}, ${flush.hash},`,
-	`${rel('abort_gzip_signal')}, ${handler.len}, ${handler.head}, ${handler.hash},`,
-	`${rel('inptr')}, ${rel('insize')}, ${rel('inbuf')}, ${rel('ifd')}, ${rel('window')}, ${rel('outcnt')}, ${rel('bk')}, ${rel('bb')}`
+	`${rel('fill_inbuf')}, ${fill.len}, ${fill.hash},`,
+	`${rel('flush_window')}, ${flush.len}, ${flush.hash},`,
+	`${rel('abort_gzip_signal')}, ${handler.len}, ${handler.hash},`,
+	`${rel('inptr')}, ${rel('insize')}, ${rel('inbuf')}, ${rel('ifd')}, ${rel('window')}, ${rel('outcnt')}, ${rel('bk')}, ${rel('bb')},`,
+	`{${regions}}`
 ].join('\n');
 const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, '../../../src/gmux/katybug/inflate-sigs.h');
