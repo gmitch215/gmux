@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 27 Nov 2026 19:00:00 -0400
+Subject: [PATCH] fork_transformer: pass all three arguments to the child
+
+The NOMMU branch of fork_transformer builds its child's argument array
+as "void *arg[2] = {&fd, transform_prog, &fd_pipe}". The array holds two
+pointers, so &fd_pipe is dropped and fork_transformer_child reads
+args[2] past the end of the array. The child then closes and moves
+whatever fds that stack word points at: "tar xzf -" prints "can't
+duplicate file descriptor: Bad file descriptor" and tar fails to extract
+a gzip or xz archive.
+
+The array takes three pointers.
+---
+diff --git a/archival/libarchive/open_transformer.c b/archival/libarchive/open_transformer.c
+--- a/archival/libarchive/open_transformer.c
++++ b/archival/libarchive/open_transformer.c
+@@ -157,5 +157,5 @@
+ 	}
+ #else
+-	void *arg[2] = {&fd, transform_prog, &fd_pipe};
++	void *arg[3] = {&fd, (void *)transform_prog, &fd_pipe};
+ 	clone(fork_transformer_child, NULL, CLONE_VM | CLONE_VFORK | SIGCHLD, arg);
+ #endif
+--
+2.43.0

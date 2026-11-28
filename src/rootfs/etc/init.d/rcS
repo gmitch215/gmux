@@ -1,6 +1,9 @@
 #!/bin/sh
 # the machine's own address, which the site's relay connects to
 /sbin/ifconfig lo 127.0.0.1 up
+# a second file system, for the tests and programs that move or copy between devices
+mkdir -p /dev/shm
+mount -t tmpfs tmpfs /dev/shm
 # the site's machine serves /www with lighttpd, which is up before the task cap below so the cap counts it
 read -r cmdline < /proc/cmdline
 case " $cmdline " in
