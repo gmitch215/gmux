@@ -45,8 +45,83 @@ interface Probe {
 	pages?: number;
 	/** the machine's `maxcpus=`: a probe that sets it boots a machine of its own */
 	maxcpus?: number;
+	/** a machine of its own whose outbound connects the host's fake peers answer */
+	outbound?: boolean;
 	/** problems the host finds in the probe's output, beyond its lines and PASS count */
 	check?: (section: string) => string[];
+}
+
+/** the fake peers tests/c/outbound.c connects to, by address: what each recorded and whether it saw the guest's end */
+interface OutboundPeer {
+	host: string;
+	port: number;
+	received: Uint8Array[];
+	ended: boolean;
+}
+let outboundPeers: OutboundPeer[] = [];
+let outboundOpen: () => number = () => 0;
+
+/** the fake peers behind 192.0.2.x (RFC 5737), each scripted by its address */
+async function outboundFake() {
+	const { fromStreams } = await import('edgeport/core');
+	const enc = new TextEncoder();
+	const factory = async (host: string, port: number) => {
+		if (host === '192.0.2.66')
+			throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+		if (host === '192.0.2.67') return new Promise<never>(() => {});
+		const toGuest = new TransformStream<Uint8Array, Uint8Array>();
+		const fromGuest = new TransformStream<Uint8Array, Uint8Array>();
+		const writer = toGuest.writable.getWriter();
+		const peer: OutboundPeer = { host, port, received: [], ended: false };
+		outboundPeers.push(peer);
+		void (async () => {
+			if (host === '192.0.2.69') {
+				await writer.write(enc.encode('banner\n'));
+				await writer.close();
+			}
+			if (host === '192.0.2.68') {
+				await writer.write(enc.encode('x'));
+				// an abort right behind the write would drop the byte inside the stream
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				return void (await writer.abort(
+					Object.assign(new Error('reset'), { code: 'ECONNRESET' })
+				));
+			}
+			const reader = fromGuest.readable.getReader();
+			for (;;) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				peer.received.push(value);
+			}
+			peer.ended = true;
+			if (host === '192.0.2.1') {
+				await writer.write(enc.encode('reply:'));
+				for (const part of peer.received) await writer.write(part);
+				await writer.close();
+			}
+		})().catch(() => {});
+		return fromStreams(toGuest.readable, fromGuest.writable);
+	};
+	return factory;
+}
+
+/** what the fake peers recorded is what the guest sent, and nothing is left open at the end */
+function outboundCheck(): string[] {
+	const joined = (port: number) =>
+		Buffer.concat(outboundPeers.find((p) => p.port === port)?.received ?? []).toString(
+			'latin1'
+		);
+	const big = Array.from({ length: 20000 }, (_, i) => String.fromCharCode(97 + (i % 26))).join(
+		''
+	);
+	return [
+		...(joined(7000) === 'hello outbound' ? [] : [`the peer on 7000 got "${joined(7000)}"`]),
+		...(joined(7001) === big ? [] : ['the peer on 7001 got other bytes than the guest sent']),
+		...(outboundPeers.some((p) => p.port === 7000 && p.ended)
+			? []
+			: ['no peer saw the guest end']),
+		...(outboundOpen() === 0 ? [] : [`${outboundOpen()} outbound streams are still open`])
+	];
 }
 
 /**
@@ -186,6 +261,7 @@ const probes: Record<string, Probe> = {
 	},
 	vf: { lines: ['from-exec', 'child 1 exited 0', 'second exited 7', 'third exited 9'] },
 	sig: { lines: ['handler slept', 'after pause'] },
+	sjlj: { lines: [], passes: 4 },
 	thr: { lines: ['threads count 40000'] },
 	spin: { lines: [], passes: 3 },
 	// 128 KiB in a mapping of its own, the arguments in another, and a 122 KiB frame on it with no
@@ -198,6 +274,10 @@ const probes: Record<string, Probe> = {
 	// the kernel's generation counters (patch 0030) against the state they guard, after each call of a
 	// scripted sequence in this task, a thread, a fork child and an exec
 	gens: { evacuate: true, lines: ['SUMMARY'], passes: 9, check: gensCheck },
+	// the missing-name answer (kernel patch 0050) against the lookup it skips: one battery of misses,
+	// creations, renames, links, mounts, relative paths and non-root tasks, run with the answer off, on
+	// and in verify mode, gives one transcript and verify counts no mismatch
+	negative: { lines: ['mismatches 0'], passes: 7 },
 	// foreign ELFs (tests/c/katybug/run.sh builds them) run by katybug inside the machine
 	katybug: {
 		program: null,
@@ -406,7 +486,7 @@ const probes: Record<string, Probe> = {
 	posix: {
 		setup: 'ifconfig lo 127.0.0.1 up; mkdir -p /lua-tests',
 		lines: [],
-		passes: 31
+		passes: 39
 	},
 	// perl's core XS modules as side modules: every extension loads through dlopen, and the script
 	// prints what the same perl prints natively (perl-xs.out)
@@ -569,9 +649,29 @@ const probes: Record<string, Probe> = {
 		lines: [],
 		passes: 1
 	},
+	// rcS mounts a tmpfs on /dev/shm: a second device, which a copy or a move can cross
+	tmpfs: {
+		program: null,
+		cmd:
+			'grep -q "^tmpfs /dev/shm tmpfs" /proc/mounts && echo "PASS /dev/shm is a tmpfs" || echo "FAIL no tmpfs on /dev/shm"; ' +
+			'a=$(stat -c %d /); b=$(stat -c %d /dev/shm 2> /dev/null); ' +
+			'[ -n "$b" ] && [ "$a" != "$b" ] && echo "PASS /dev/shm is another device" || echo "FAIL one device"; ' +
+			'echo x > /dev/shm/f && mv /dev/shm/f /tmp/f && [ "$(cat /tmp/f)" = x ] && echo "PASS a move across the devices" || echo "FAIL move across"',
+		lines: [],
+		passes: 3
+	},
 	// a thread cannot change its affinity; a program may set a mask of several cpus and exit (the
 	// kernel once panicked in release_thread)
 	affinity: { cmd: 'affinity; echo "affinity rc $?"', lines: ['affinity rc 0'], passes: 5 },
+	// a connect out of the machine to the host's fake peers on 192.0.2.x: bytes both ways, the
+	// platform's refusals, a peer's refusal, silence, reset and end, and a connect closed half way
+	outbound: {
+		outbound: true,
+		pages: 800,
+		lines: [],
+		passes: 16,
+		check: outboundCheck
+	},
 	// sleepers and a busy task on the one user cpu (maxcpus=2: the interrupt cpu and one more): each
 	// sleeper's timer fires when the busy task next yields in user mode
 	timers: {
@@ -779,7 +879,16 @@ appendCpio(join(build, 'kernel/initramfs.bin'), initrd, [
 
 // one line per probe: the tty cuts a canonical line at 4095 bytes; stdin stays off the typed lines
 // (stty -echo: input that reaches the tty while a probe runs is echoed into the probe's output)
-async function boot(group: string[], maximumPages: number, maxcpus = 3) {
+async function boot(group: string[], maximumPages: number, maxcpus = 3, outbound = false) {
+	let hostLogged: (line: string) => void = () => {};
+	const table = outbound
+		? new (await import('../../src/worker/machine/outbound.ts')).Outbound({
+				factory: await outboundFake(),
+				connectTimeoutMs: 1500,
+				log: (line) => hostLogged(line)
+			})
+		: undefined;
+	if (table) outboundOpen = () => table.open;
 	const script = group
 		.map(
 			(name) =>
@@ -788,6 +897,7 @@ async function boot(group: string[], maximumPages: number, maxcpus = 3) {
 		.join('\n');
 	let output = '';
 	const hostLog: string[] = [];
+	hostLogged = (line) => void hostLog.push(line);
 	let typed = false;
 	const machine = new Machine({
 		vmlinux: new WebAssembly.Module(
@@ -804,6 +914,7 @@ async function boot(group: string[], maximumPages: number, maxcpus = 3) {
 		...(execCache ? { execCache } : {}),
 		...(prefill ? { prefillInstances: 4 } : {}),
 		guarded,
+		...(table ? { outbound: table } : {}),
 		// FROZEN=1: a host clock that never moves, as a deployed Worker's while code runs
 		...(process.env.FROZEN ? { now: () => 0n } : {}),
 		runtime: {
@@ -839,7 +950,15 @@ if (shared.length) {
 	for (const name of shared) boots.set(name, main);
 }
 for (const name of own)
-	boots.set(name, await boot([name], probes[name]!.pages ?? 4096, probes[name]!.maxcpus));
+	boots.set(
+		name,
+		await boot(
+			[name],
+			probes[name]!.pages ?? 4096,
+			probes[name]!.maxcpus,
+			probes[name]!.outbound
+		)
+	);
 const machine = [...boots.values()].at(-1)!.machine;
 const mainMachine = shared.length ? boots.get(shared[0]!)!.machine : machine;
 

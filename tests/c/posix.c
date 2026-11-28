@@ -197,6 +197,64 @@ static void cgroups(void) {
     );
 }
 
+/* memfd seals (kernel patch 0046): a memfd without MFD_ALLOW_SEALING is sealed
+ * against sealing, and the seals refuse the writes, truncates and writable
+ * shared mappings that Linux refuses, as systemd's executor state needs */
+static void sealing(void) {
+    int fixed = memfd_create("fixed", 0);
+    CHECK(
+        "memfd without MFD_ALLOW_SEALING holds F_SEAL_SEAL only",
+        fixed >= 0 && fcntl(fixed, F_GET_SEALS) == F_SEAL_SEAL &&
+            fcntl(fixed, F_ADD_SEALS, F_SEAL_WRITE) < 0 && errno == EPERM
+    );
+    int m = memfd_create("sealed", MFD_ALLOW_SEALING);
+    int none = m >= 0 && fcntl(m, F_GET_SEALS) == 0;
+    int sized = ftruncate(m, 8192) == 0 && pwrite(m, "seal", 4, 0) == 4;
+    CHECK(
+        "memfd with MFD_ALLOW_SEALING starts with no seals",
+        none && sized && fcntl(m, F_ADD_SEALS, 1 << 16) < 0 && errno == EINVAL
+    );
+    int shrink = fcntl(m, F_ADD_SEALS, F_SEAL_SHRINK) == 0;
+    int cut = ftruncate(m, 4096) < 0 && errno == EPERM;
+    CHECK(
+        "F_SEAL_SHRINK refuses a smaller size, a larger one still works",
+        shrink && cut && ftruncate(m, 12288) == 0 && ftruncate(m, 8192) < 0
+    );
+    int grow = fcntl(m, F_ADD_SEALS, F_SEAL_GROW) == 0;
+    int past = pwrite(m, "x", 1, 12288) < 0 && errno == EPERM;
+    CHECK(
+        "F_SEAL_GROW refuses a larger size and a write past the end",
+        grow && ftruncate(m, 16384) < 0 && errno == EPERM && past &&
+            pwrite(m, "ok", 2, 100) == 2
+    );
+    void* w = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+    int busy = w != MAP_FAILED && fcntl(m, F_ADD_SEALS, F_SEAL_WRITE) < 0 &&
+               errno == EBUSY;
+    if (w != MAP_FAILED) munmap(w, 4096);
+    CHECK("F_SEAL_WRITE is EBUSY while a writable mapping lives", busy);
+    int wrote = fcntl(m, F_ADD_SEALS, F_SEAL_WRITE) == 0;
+    errno = 0;
+    CHECK(
+        "F_SEAL_WRITE refuses write",
+        wrote && pwrite(m, "no", 2, 0) < 0 && errno == EPERM
+    );
+    void* rw = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+    int rwerr = errno;
+    void* ro = mmap(0, 4096, PROT_READ, MAP_SHARED, m, 0);
+    CHECK(
+        "F_SEAL_WRITE refuses a writable shared mapping, a read-only one works",
+        rw == MAP_FAILED && rwerr == EPERM && ro != MAP_FAILED &&
+            !memcmp(ro, "seal", 4)
+    );
+    int seal = fcntl(m, F_ADD_SEALS, F_SEAL_SEAL) == 0;
+    int all = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    CHECK(
+        "F_SEAL_SEAL refuses more seals, F_GET_SEALS reads them all",
+        seal && fcntl(m, F_ADD_SEALS, F_SEAL_GROW) < 0 && errno == EPERM &&
+            fcntl(m, F_GET_SEALS) == all
+    );
+}
+
 #define IP_OPTION_CYCLES 3000
 
 static long free_kb(void) {
@@ -361,5 +419,6 @@ int main(void) {
     memory();
     io();
     cgroups();
+    sealing();
     return 0;
 }
