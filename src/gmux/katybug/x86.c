@@ -199,14 +199,32 @@ static void jump(struct dec* d, struct kb_block* b, uint64_t target) {
  */
 static int sse_op(uint8_t op) {
     if (op >= 0x10 && op <= 0x17) return 1;
-    if (op >= 0x28 && op <= 0x2f && op != 0x2b) return 1;
+    if (op >= 0x28 && op <= 0x2f) return 1;
     if (op >= 0x50 && op <= 0x76) return 1;
     if (op == 0x7e || op == 0x7f || op == 0xae || op == 0xc2 || op == 0xc4 ||
         op == 0xc5 || op == 0xc6)
         return 1;
-    if (op >= 0xd1 && op <= 0xfe && op != 0xd0 && op != 0xe0 && op != 0xf0 &&
-        op != 0xf7)
+    if (op >= 0xd1 && op <= 0xfe && op != 0xd0 && op != 0xf0 && op != 0xf7)
         return 1;
+    return 0;
+}
+
+/* the imm's low byte for a 0f 38 or 0f 3a opcode, 0 when it is not decoded;
+   ptest, pextr and pinsr take the code of the older instruction with the same
+   gpr and flag effects, which the lifter reads them by */
+static int sse4_code(int esc, int op3) {
+    if (esc == 0x38) {
+        if (op3 == 0x17) return 0x2e;
+        if (op3 <= 0x0b || op3 == 0x10 || op3 == 0x14 || op3 == 0x15 ||
+            (op3 >= 0x1c && op3 <= 0x1e) || (op3 >= 0x20 && op3 <= 0x25) ||
+            op3 == 0x28 || op3 == 0x29 || op3 == 0x2b ||
+            (op3 >= 0x30 && op3 <= 0x35) || (op3 >= 0x38 && op3 <= 0x40))
+            return 0x38;
+        return 0;
+    }
+    if (op3 >= 0x14 && op3 <= 0x17) return 0x7e;
+    if (op3 == 0x20 || op3 == 0x22) return 0xc4;
+    if ((op3 >= 0x08 && op3 <= 0x0f) || op3 == 0x21 || op3 == 0x44) return 0x3a;
     return 0;
 }
 
@@ -631,6 +649,21 @@ static int one(struct dec* d, struct kb_block* blk) {
             break;
         case 0x0f: {
             uint8_t op2 = byte(d);
+            if (op2 == 0x38 || op2 == 0x3a) {
+                uint8_t op3 = byte(d);
+                int code =
+                    d->osize && !d->rep && !d->bad ? sse4_code(op2, op3) : 0;
+                if (code) {
+                    modrm(d);
+                    int ext = op2 == 0x3a ? (int) imm(d, 1) & 0xff : 0;
+                    if (d->mem) address(d);
+                    put(d, KB_SSE, (d->rex & 8) ? 8 : 4, d->reg, TA,
+                        d->mem ? 0x80 : d->rm,
+                        (int64_t) code | (0x66 << 8) | (ext << 16) |
+                            ((int64_t) op3 << 24));
+                    return 0;
+                }
+            }
             if (sse_op(op2)) {
                 int pre = d->rep ? d->rep : d->osize ? 0x66 : 0;
                 modrm(d);

@@ -485,6 +485,378 @@ for (const ins of [
 ])
 	for (const c of [0, 1, 7, 15, 16, 31, 33, 63, 64]) sse(`${ins} $${c}, %xmm0`, edge, false, 2);
 
+// the SSE2 forms above leave out, SSSE3, SSE4.1 and pclmulqdq: 128-bit operands from lane pools,
+// written into xmm0 to xmm2 by the case itself, drawn from their own stream so the cases above
+// keep their inputs
+const rng = new Random(8);
+type Kind = 'b' | 'w' | 'd' | 'q' | 'r' | 'f' | 'g';
+const POOLS: Record<string, [number, bigint[]]> = {
+	b: [8, [0n, 1n, 2n, 0x7fn, 0x80n, 0x81n, 0xfen, 0xffn, 0x55n, 0xaan, 0x0fn, 0x10n]],
+	w: [
+		16,
+		[0n, 1n, 0x7fffn, 0x8000n, 0x8001n, 0xffffn, 0xfffen, 0xffn, 0xff00n, 0x4000n, 0xc000n]
+	],
+	d: [
+		32,
+		[
+			0n,
+			1n,
+			0x7fffffffn,
+			0x80000000n,
+			0x80000001n,
+			0xffffffffn,
+			0xfffffffen,
+			0xffffn,
+			0xffff0000n,
+			0x40000000n
+		]
+	],
+	q: [
+		64,
+		[
+			0n,
+			1n,
+			0x7fffffffffffffffn,
+			0x8000000000000000n,
+			0x8000000000000001n,
+			0xffffffffffffffffn,
+			0xffffffffn,
+			0xffffffff00000000n
+		]
+	],
+	f: [
+		32,
+		[
+			0n,
+			0x80000000n,
+			0x3f800000n,
+			0xbf800000n,
+			0x3f000000n,
+			0xbf000000n,
+			0x3fc00000n,
+			0xbfc00000n,
+			0x40200000n,
+			0xc0200000n,
+			0x00000001n,
+			0x807fffffn,
+			0x007fffffn,
+			0x7f800000n,
+			0xff800000n,
+			0x7fc00000n,
+			0xffc00000n,
+			0x7f800001n,
+			0x4b000000n,
+			0x4b000001n,
+			0x4b800000n,
+			0x7f7fffffn,
+			0x3effffffn,
+			0x3f7fffffn
+		]
+	],
+	g: [
+		64,
+		[
+			0n,
+			0x8000000000000000n,
+			0x3ff0000000000000n,
+			0xbff0000000000000n,
+			0x3fe0000000000000n,
+			0xbfe0000000000000n,
+			0x3ff8000000000000n,
+			0xbff8000000000000n,
+			0x4004000000000000n,
+			0xc004000000000000n,
+			1n,
+			0x800fffffffffffffn,
+			0x000fffffffffffffn,
+			0x7ff0000000000000n,
+			0xfff0000000000000n,
+			0x7ff8000000000000n,
+			0xfff8000000000000n,
+			0x7ff0000000000001n,
+			0x4330000000000000n,
+			0x4330000000000001n,
+			0x7fefffffffffffffn,
+			0x3fdfffffffffffffn,
+			0x3fefffffffffffffn
+		]
+	]
+};
+const laneWord = (kind: Kind): bigint => {
+	if (kind === 'r') return rng.getrandbits(64);
+	const [width, pool] = POOLS[kind]!;
+	let v = 0n;
+	for (let i = 0; i < 64 / width; i++) {
+		const lane = rng.randrange(5) ? rng.choice(pool) : rng.getrandbits(width);
+		v |= lane << BigInt(i * width);
+	}
+	return v;
+};
+const vec = (kind: Kind): [bigint, bigint] => [laneWord(kind), laneWord(kind)];
+const xmm = (reg: string, off: number, [lo, hi]: [bigint, bigint]) =>
+	`movabs $${lo}, %r9\n\tmov %r9, ${off}(%rsi)\n\tmovabs $${hi}, %r9\n\tmov %r9, ${off + 8}(%rsi)\n\tmovdqu ${off}(%rsi), ${reg}`;
+const SSE_OUT2 = `movdqa %xmm2, %xmm0\n\t${SSE_OUT}`;
+const MEM_OUT = `movdqu 32(%rsi), %xmm0\n\t${SSE_OUT}`;
+const INT_KINDS: Kind[] = ['b', 'w', 'd', 'q', 'r'];
+
+function vx(
+	label: string,
+	ins: string,
+	n = 24,
+	kinds: Kind[] = INT_KINDS,
+	post = SSE_OUT,
+	mask = ARITH,
+	three = false
+) {
+	for (let k = 0; k < n; k++) {
+		const kind = rng.choice(kinds);
+		const code = [
+			xmm('%xmm0', 16, vec(kind)),
+			xmm('%xmm1', 32, vec(kind)),
+			three ? xmm('%xmm2', 48, vec(kind)) : '',
+			ins,
+			post
+		]
+			.filter(Boolean)
+			.join('\n\t');
+		cases.push([
+			`${label}#${k}`,
+			code,
+			rng.choice(EDGE),
+			rng.choice(EDGE),
+			rng.choice([0, ARITH]),
+			mask
+		]);
+	}
+}
+function fixed(
+	label: string,
+	ins: string,
+	a: [bigint, bigint],
+	b: [bigint, bigint],
+	post = SSE_OUT,
+	mask = ARITH
+) {
+	const code = [xmm('%xmm0', 16, a), xmm('%xmm1', 32, b), ins, post].join('\n\t');
+	cases.push([`${label}#0`, code, 0n, 0n, 0, mask]);
+}
+
+for (const ins of [
+	'pmullw',
+	'pmulhw',
+	'pmulhuw',
+	'pmaddwd',
+	'pavgb',
+	'pavgw',
+	'pminsw',
+	'pmaxsw',
+	'psadbw'
+]) {
+	vx(`sse2 ${ins}`, `${ins} %xmm1, %xmm0`, 32);
+	vx(`sse2 ${ins} m`, `${ins} 32(%rsi), %xmm0`, 4);
+}
+for (const ins of ['movntdq', 'movntps', 'movntpd'])
+	vx(`sse2 ${ins}`, `${ins} %xmm0, 32(%rsi)`, 4, INT_KINDS, MEM_OUT);
+for (const ins of [
+	'movaps %xmm1, %xmm0',
+	'movups 32(%rsi), %xmm0',
+	'movdqa 32(%rsi), %xmm0',
+	'movdqu 33(%rsi), %xmm0',
+	'movapd %xmm1, %xmm0',
+	'movhlps %xmm1, %xmm0',
+	'movlhps %xmm1, %xmm0',
+	'movlps 32(%rsi), %xmm0',
+	'movhps 32(%rsi), %xmm0',
+	'movlpd 33(%rsi), %xmm0',
+	'movhpd 33(%rsi), %xmm0',
+	'movq %xmm1, %xmm0',
+	'movq 33(%rsi), %xmm0',
+	'movd 33(%rsi), %xmm0',
+	'movd %ebx, %xmm0',
+	'movq %rbx, %xmm0',
+	'pshufd $0xe4, 32(%rsi), %xmm0',
+	'pshuflw $0x4e, 32(%rsi), %xmm0',
+	'pshufhw $0xb1, 32(%rsi), %xmm0'
+])
+	vx(`sse2 ${ins}`, ins, 4);
+for (const ins of [
+	'movups %xmm0, 33(%rsi)',
+	'movdqu %xmm0, 35(%rsi)',
+	'movlps %xmm0, 33(%rsi)',
+	'movhps %xmm0, 33(%rsi)',
+	'movlpd %xmm0, 34(%rsi)',
+	'movhpd %xmm0, 34(%rsi)',
+	'movq %xmm0, 35(%rsi)',
+	'movd %xmm0, 35(%rsi)',
+	'movss %xmm0, 35(%rsi)',
+	'movsd %xmm0, 35(%rsi)'
+])
+	vx(`sse2 ${ins}`, ins, 4, INT_KINDS, MEM_OUT);
+for (const ins of ['movd %xmm1, %ebx', 'movq %xmm1, %rbx', 'movd %xmm0, %ebx', 'movq %xmm0, %rbx'])
+	vx(`sse2 ${ins}`, ins, 6);
+for (const k of [0x00, 0x1b, 0x39, 0x4e, 0x93, 0xb1, 0xe4, 0xff, 0xaa])
+	vx(`sse2 pshufd $${k}`, `pshufd $${k}, %xmm1, %xmm0`, 4);
+
+const SSSE3 = [
+	'pshufb',
+	'phaddw',
+	'phaddd',
+	'phaddsw',
+	'phsubw',
+	'phsubd',
+	'phsubsw',
+	'pmaddubsw',
+	'pmulhrsw',
+	'psignb',
+	'psignw',
+	'psignd',
+	'pabsb',
+	'pabsw',
+	'pabsd'
+];
+for (const ins of SSSE3) {
+	vx(`ssse3 ${ins}`, `${ins} %xmm1, %xmm0`, 32);
+	vx(`ssse3 ${ins} m`, `${ins} 32(%rsi), %xmm0`, 4);
+}
+fixed(
+	'ssse3 pshufb ramp',
+	'pshufb %xmm1, %xmm0',
+	[0x0706050403020100n, 0x0f0e0d0c0b0a0908n],
+	[0x8f0e0d0c0b0a0908n, 0x0001020304050680n]
+);
+fixed(
+	'ssse3 pshufb ramp m',
+	'pshufb 32(%rsi), %xmm0',
+	[0x0706050403020100n, 0x0f0e0d0c0b0a0908n],
+	[0x7f1f10ff80812004n, 0x1011121314151617n]
+);
+for (const k of [0, 1, 4, 7, 8, 12, 15, 16, 17, 24, 31, 32, 255]) {
+	vx(`ssse3 palignr $${k}`, `palignr $${k}, %xmm1, %xmm0`, 4);
+	vx(`ssse3 palignr $${k} m`, `palignr $${k}, 32(%rsi), %xmm0`, 1);
+}
+
+for (const ins of [
+	'pminsb',
+	'pminud',
+	'pminuw',
+	'pminsd',
+	'pmaxsb',
+	'pmaxud',
+	'pmaxuw',
+	'pmaxsd',
+	'pmulld',
+	'pmuldq',
+	'pcmpeqq',
+	'packusdw'
+]) {
+	vx(`sse4 ${ins}`, `${ins} %xmm1, %xmm0`, 32);
+	vx(`sse4 ${ins} m`, `${ins} 32(%rsi), %xmm0`, 4);
+}
+for (const ins of [
+	'pmovsxbw',
+	'pmovsxbd',
+	'pmovsxbq',
+	'pmovsxwd',
+	'pmovsxwq',
+	'pmovsxdq',
+	'pmovzxbw',
+	'pmovzxbd',
+	'pmovzxbq',
+	'pmovzxwd',
+	'pmovzxwq',
+	'pmovzxdq'
+]) {
+	vx(`sse4 ${ins}`, `${ins} %xmm1, %xmm0`, 12);
+	vx(`sse4 ${ins} m`, `${ins} 33(%rsi), %xmm0`, 4);
+}
+for (const k of [0x00, 0xff, 0xa5, 0x5a, 0x01, 0x80, 0x0f, 0xf0]) {
+	vx(`sse4 pblendw $${k}`, `pblendw $${k}, %xmm1, %xmm0`, 3);
+	vx(`sse4 blendps $${k & 15}`, `blendps $${k & 15}, %xmm1, %xmm0`, 2);
+	vx(`sse4 blendpd $${k & 3}`, `blendpd $${k & 3}, %xmm1, %xmm0`, 2);
+}
+vx('sse4 pblendw m', 'pblendw $0x96, 32(%rsi), %xmm0', 4);
+for (const ins of ['pblendvb', 'blendvps', 'blendvpd']) {
+	vx(`sse4 ${ins}`, `${ins} %xmm0, %xmm1, %xmm2`, 24, INT_KINDS, SSE_OUT2, ARITH, true);
+	vx(`sse4 ${ins} m`, `${ins} %xmm0, 32(%rsi), %xmm2`, 4, INT_KINDS, SSE_OUT2, ARITH, true);
+	vx(`sse4 ${ins} self`, `${ins} %xmm0, %xmm1, %xmm0`, 4);
+}
+for (const k of [0, 3, 7, 15, 16, 31]) {
+	vx(`sse4 pextrb $${k}`, `pextrb $${k}, %xmm0, %ebx`, 4);
+	vx(`sse4 pextrb $${k} m`, `pextrb $${k}, %xmm0, 33(%rsi)`, 2, INT_KINDS, MEM_OUT);
+	vx(`sse4 pinsrb $${k}`, `pinsrb $${k}, %ebx, %xmm0`, 4);
+	vx(`sse4 pinsrb $${k} m`, `pinsrb $${k}, 33(%rsi), %xmm0`, 2);
+}
+for (const k of [0, 3, 7, 8])
+	vx(`sse4 pextrw $${k} m`, `pextrw $${k}, %xmm0, 35(%rsi)`, 3, INT_KINDS, MEM_OUT);
+for (const k of [0, 1, 2, 3, 4, 7]) {
+	vx(`sse4 pextrd $${k}`, `pextrd $${k}, %xmm0, %ebx`, 4);
+	vx(`sse4 pextrd $${k} m`, `pextrd $${k}, %xmm0, 35(%rsi)`, 2, INT_KINDS, MEM_OUT);
+	vx(`sse4 pinsrd $${k}`, `pinsrd $${k}, %ebx, %xmm0`, 4);
+	vx(`sse4 pinsrd $${k} m`, `pinsrd $${k}, 35(%rsi), %xmm0`, 2);
+	vx(`sse4 extractps $${k}`, `extractps $${k}, %xmm0, %ebx`, 3);
+	vx(`sse4 extractps $${k} m`, `extractps $${k}, %xmm0, 35(%rsi)`, 2, INT_KINDS, MEM_OUT);
+}
+for (const k of [0, 1, 2, 3]) {
+	vx(`sse4 pextrq $${k}`, `pextrq $${k}, %xmm0, %rbx`, 4);
+	vx(`sse4 pextrq $${k} m`, `pextrq $${k}, %xmm0, 35(%rsi)`, 2, INT_KINDS, MEM_OUT);
+	vx(`sse4 pinsrq $${k}`, `pinsrq $${k}, %rbx, %xmm0`, 4);
+	vx(`sse4 pinsrq $${k} m`, `pinsrq $${k}, 35(%rsi), %xmm0`, 2);
+}
+for (const k of [0x00, 0x10, 0x4d, 0x8f, 0xb0, 0xc7, 0xd1, 0xff, 0x2a, 0x3f]) {
+	vx(`sse4 insertps $${k}`, `insertps $${k}, %xmm1, %xmm0`, 3, ['f', 'd']);
+	vx(`sse4 insertps $${k} m`, `insertps $${k}, 35(%rsi), %xmm0`, 2, ['f', 'd']);
+}
+vx('sse4 ptest', 'ptest %xmm1, %xmm0', 40, INT_KINDS, SSE_OUT, ARITH);
+vx('sse4 ptest m', 'ptest 32(%rsi), %xmm0', 8, INT_KINDS, SSE_OUT, ARITH);
+const ONES: [bigint, bigint] = [0xffffffffffffffffn, 0xffffffffffffffffn];
+const ZERO: [bigint, bigint] = [0n, 0n];
+const MIX: [bigint, bigint] = [0x00ff00ff00ff00ffn, 0xff00ff00ff00ff00n];
+for (const [x, y] of [
+	[ONES, ONES],
+	[ZERO, ONES],
+	[ONES, ZERO],
+	[ZERO, ZERO],
+	[MIX, ONES],
+	[ONES, MIX],
+	[MIX, MIX],
+	[MIX, [MIX[1], MIX[0]]]
+] as [[bigint, bigint], [bigint, bigint]][])
+	fixed('sse4 ptest fixed', 'ptest %xmm1, %xmm0', x, y);
+
+const ROUND = [0, 1, 2, 3, 8, 9, 10, 11];
+for (const k of ROUND) {
+	vx(`sse4 roundsd $${k}`, `roundsd $${k}, %xmm1, %xmm0`, 12, ['g']);
+	vx(`sse4 roundss $${k}`, `roundss $${k}, %xmm1, %xmm0`, 12, ['f']);
+	vx(`sse4 roundpd $${k}`, `roundpd $${k}, %xmm1, %xmm0`, 12, ['g']);
+	vx(`sse4 roundps $${k}`, `roundps $${k}, %xmm1, %xmm0`, 12, ['f']);
+}
+vx('sse4 roundsd m', 'roundsd $1, 32(%rsi), %xmm0', 4, ['g']);
+vx('sse4 roundss m', 'roundss $2, 35(%rsi), %xmm0', 4, ['f']);
+vx('sse4 roundpd m', 'roundpd $3, 32(%rsi), %xmm0', 4, ['g']);
+vx('sse4 roundps m', 'roundps $0, 32(%rsi), %xmm0', 4, ['f']);
+for (const rc of [0, 1, 2, 3]) {
+	const mx = `movl $${0x1f80 | (rc << 13)}, 56(%rsi)\n\tldmxcsr 56(%rsi)`;
+	const back = 'movl $0x1f80, 56(%rsi)\n\tldmxcsr 56(%rsi)';
+	for (const k of [4, 12]) {
+		vx(`sse4 roundsd $${k} rc${rc}`, `${mx}\n\troundsd $${k}, %xmm1, %xmm0\n\t${back}`, 8, [
+			'g'
+		]);
+		vx(`sse4 roundss $${k} rc${rc}`, `${mx}\n\troundss $${k}, %xmm1, %xmm0\n\t${back}`, 8, [
+			'f'
+		]);
+		vx(`sse4 roundpd $${k} rc${rc}`, `${mx}\n\troundpd $${k}, %xmm1, %xmm0\n\t${back}`, 8, [
+			'g'
+		]);
+		vx(`sse4 roundps $${k} rc${rc}`, `${mx}\n\troundps $${k}, %xmm1, %xmm0\n\t${back}`, 8, [
+			'f'
+		]);
+	}
+}
+for (const k of [0x00, 0x01, 0x10, 0x11]) {
+	vx(`pclmulqdq $${k}`, `pclmulqdq $${k}, %xmm1, %xmm0`, 24);
+	vx(`pclmulqdq $${k} m`, `pclmulqdq $${k}, 32(%rsi), %xmm0`, 4);
+}
+
 // x87: operands as 80-bit values, each case records the 80-bit result, the status word and EFLAGS
 const F80: [bigint, number][] = [
 	[0n, 0],

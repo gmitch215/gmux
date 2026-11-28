@@ -3,8 +3,37 @@
 
 #include "kb.h"
 
-typedef struct {
+/* -DKB_VEC=0 keeps the scalar lane loops under clang too */
+#ifndef KB_VEC
+    #ifdef __clang__
+        #define KB_VEC 1
+    #else
+        #define KB_VEC 0
+    #endif
+#endif
+
+#if KB_VEC
+typedef uint8_t u8x16 __attribute__((vector_size(16)));
+typedef int8_t i8x16 __attribute__((vector_size(16)));
+typedef uint16_t u16x8 __attribute__((vector_size(16)));
+typedef int16_t i16x8 __attribute__((vector_size(16)));
+typedef uint32_t u32x4 __attribute__((vector_size(16)));
+typedef int32_t i32x4 __attribute__((vector_size(16)));
+#endif
+
+typedef union {
     uint64_t q[2];
+    uint32_t d[4];
+    uint16_t w[8];
+    uint8_t b[16];
+#if KB_VEC
+    u8x16 vb;
+    i8x16 vsb;
+    u16x8 vw;
+    i16x8 vsw;
+    u32x4 vd;
+    i32x4 vsd;
+#endif
 } v128;
 
 static v128 xload(struct kb_cpu* cpu, const struct kb_ins* x, int bytes) {
@@ -15,7 +44,7 @@ static v128 xload(struct kb_cpu* cpu, const struct kb_ins* x, int bytes) {
             v.q[0] = kb_load(cpu, a, 8);
         else
             v.q[0] = kb_load(cpu, a, bytes);
-        if (bytes == 16) v.q[1] = kb_load(cpu, a + 8, 8);
+        if (bytes == 16 && !cpu->fault) v.q[1] = kb_load(cpu, a + 8, 8);
     }
     else
         memcpy(&v, cpu->x[x->c & 15], 16);
@@ -28,7 +57,7 @@ static void xstore(
     if (x->c & 0x80) {
         uint64_t a = cpu->r[x->b];
         kb_store(cpu, a, v.q[0], bytes >= 8 ? 8 : bytes);
-        if (bytes == 16) kb_store(cpu, a + 8, v.q[1], 8);
+        if (bytes == 16 && !cpu->fault) kb_store(cpu, a + 8, v.q[1], 8);
     }
     else if (bytes == 16)
         memcpy(cpu->x[x->c & 15], &v, 16);
@@ -129,87 +158,122 @@ static uint32_t op32(int op, uint32_t a, uint32_t b) {
 }
 
 static v128 lanes32(v128 a, v128 b, int op) {
-    v128 r;
-    for (int i = 0; i < 4; i++) {
-        uint32_t x = (uint32_t) (a.q[i / 2] >> (32 * (i & 1)));
-        uint32_t y = (uint32_t) (b.q[i / 2] >> (32 * (i & 1)));
-        uint32_t z;
-        switch (op) {
-            case 0xfe: z = x + y; break;
-            case 0xfa: z = x - y; break;
-            case 0x66: z = (int32_t) x > (int32_t) y ? ~0u : 0; break;
-            case 0x76: z = x == y ? ~0u : 0; break;
-            default: z = 0; break;
-        }
-        if (i & 1)
-            r.q[i / 2] |= (uint64_t) z << 32;
-        else
-            r.q[i / 2] = z;
+    v128 r = {{0, 0}};
+#if KB_VEC
+    switch (op) {
+        case 0xfe: r.vd = a.vd + b.vd; break;
+        case 0xfa: r.vd = a.vd - b.vd; break;
+        case 0x66: r.vd = (u32x4) (a.vsd > b.vsd); break;
+        case 0x76: r.vd = (u32x4) (a.vd == b.vd); break;
     }
+#else
+    for (int i = 0; i < 4; i++) {
+        uint32_t x = a.d[i], y = b.d[i];
+        switch (op) {
+            case 0xfe: r.d[i] = x + y; break;
+            case 0xfa: r.d[i] = x - y; break;
+            case 0x66: r.d[i] = (int32_t) x > (int32_t) y ? ~0u : 0; break;
+            case 0x76: r.d[i] = x == y ? ~0u : 0; break;
+        }
+    }
+#endif
     return r;
 }
 
+#if !KB_VEC
 static int sat(int v, int lo, int hi) {
     return v < lo ? lo : v > hi ? hi : v;
 }
+#endif
 
 static v128 lanes8(v128 a, v128 b, int op) {
-    uint8_t x[16], y[16], z[16];
-    memcpy(x, &a, 16);
-    memcpy(y, &b, 16);
+    v128 r = {{0, 0}};
+#if KB_VEC
+    switch (op) {
+        case 0x74: r.vb = (u8x16) (a.vb == b.vb); break;
+        case 0x64: r.vb = (u8x16) (a.vsb > b.vsb); break;
+        case 0xfc: r.vb = a.vb + b.vb; break;
+        case 0xf8: r.vb = a.vb - b.vb; break;
+        case 0xda: r.vb = __builtin_elementwise_min(a.vb, b.vb); break;
+        case 0xde: r.vb = __builtin_elementwise_max(a.vb, b.vb); break;
+        case 0xdc: r.vb = __builtin_elementwise_add_sat(a.vb, b.vb); break;
+        case 0xd8: r.vb = __builtin_elementwise_sub_sat(a.vb, b.vb); break;
+        case 0xec: r.vsb = __builtin_elementwise_add_sat(a.vsb, b.vsb); break;
+        case 0xe8: r.vsb = __builtin_elementwise_sub_sat(a.vsb, b.vsb); break;
+        case 0xe0: r.vb = (a.vb | b.vb) - ((a.vb ^ b.vb) >> 1); break;
+    }
+#else
     for (int i = 0; i < 16; i++) {
+        uint8_t x = a.b[i], y = b.b[i];
         switch (op) {
-            case 0x74: z[i] = x[i] == y[i] ? 0xff : 0; break;
-            case 0x64: z[i] = (int8_t) x[i] > (int8_t) y[i] ? 0xff : 0; break;
-            case 0xfc: z[i] = (uint8_t) (x[i] + y[i]); break;
-            case 0xf8: z[i] = (uint8_t) (x[i] - y[i]); break;
-            case 0xda: z[i] = x[i] < y[i] ? x[i] : y[i]; break;
-            case 0xde: z[i] = x[i] > y[i] ? x[i] : y[i]; break;
-            case 0xdc: z[i] = (uint8_t) sat(x[i] + y[i], 0, 255); break;
-            case 0xd8: z[i] = (uint8_t) sat(x[i] - y[i], 0, 255); break;
+            case 0x74: r.b[i] = x == y ? 0xff : 0; break;
+            case 0x64: r.b[i] = (int8_t) x > (int8_t) y ? 0xff : 0; break;
+            case 0xfc: r.b[i] = (uint8_t) (x + y); break;
+            case 0xf8: r.b[i] = (uint8_t) (x - y); break;
+            case 0xda: r.b[i] = x < y ? x : y; break;
+            case 0xde: r.b[i] = x > y ? x : y; break;
+            case 0xdc: r.b[i] = (uint8_t) sat(x + y, 0, 255); break;
+            case 0xd8: r.b[i] = (uint8_t) sat(x - y, 0, 255); break;
             case 0xec:
-                z[i] = (uint8_t) sat((int8_t) x[i] + (int8_t) y[i], -128, 127);
+                r.b[i] = (uint8_t) sat((int8_t) x + (int8_t) y, -128, 127);
                 break;
             case 0xe8:
-                z[i] = (uint8_t) sat((int8_t) x[i] - (int8_t) y[i], -128, 127);
+                r.b[i] = (uint8_t) sat((int8_t) x - (int8_t) y, -128, 127);
                 break;
-            default: z[i] = 0; break;
+            case 0xe0: r.b[i] = (uint8_t) ((x + y + 1) >> 1); break;
         }
     }
-    v128 r;
-    memcpy(&r, z, 16);
+#endif
     return r;
 }
 
 static v128 lanes16(v128 a, v128 b, int op) {
-    uint16_t x[8], y[8], z[8];
-    memcpy(x, &a, 16);
-    memcpy(y, &b, 16);
+    v128 r = {{0, 0}};
+    /* the high halves of the products stay scalar in both builds */
+    if (op == 0xe4 || op == 0xe5) {
+        for (int i = 0; i < 8; i++)
+            r.w[i] = op == 0xe4
+                         ? (uint16_t) (((uint32_t) a.w[i] * b.w[i]) >> 16)
+                         : (uint16_t) (((int32_t) (int16_t) a.w[i] *
+                                        (int16_t) b.w[i]) >>
+                                       16);
+        return r;
+    }
+#if KB_VEC
+    switch (op) {
+        case 0x75: r.vw = (u16x8) (a.vw == b.vw); break;
+        case 0x65: r.vw = (u16x8) (a.vsw > b.vsw); break;
+        case 0xfd: r.vw = a.vw + b.vw; break;
+        case 0xf9: r.vw = a.vw - b.vw; break;
+        case 0xdd: r.vw = __builtin_elementwise_add_sat(a.vw, b.vw); break;
+        case 0xd9: r.vw = __builtin_elementwise_sub_sat(a.vw, b.vw); break;
+        case 0xed: r.vsw = __builtin_elementwise_add_sat(a.vsw, b.vsw); break;
+        case 0xe9: r.vsw = __builtin_elementwise_sub_sat(a.vsw, b.vsw); break;
+        case 0xd5: r.vw = a.vw * b.vw; break;
+        case 0xea: r.vsw = __builtin_elementwise_min(a.vsw, b.vsw); break;
+        case 0xee: r.vsw = __builtin_elementwise_max(a.vsw, b.vsw); break;
+        case 0xe3: r.vw = (a.vw | b.vw) - ((a.vw ^ b.vw) >> 1); break;
+    }
+#else
     for (int i = 0; i < 8; i++) {
+        uint16_t x = a.w[i], y = b.w[i];
+        int16_t sx = (int16_t) x, sy = (int16_t) y;
         switch (op) {
-            case 0x75: z[i] = x[i] == y[i] ? 0xffff : 0; break;
-            case 0x65:
-                z[i] = (int16_t) x[i] > (int16_t) y[i] ? 0xffff : 0;
-                break;
-            case 0xfd: z[i] = (uint16_t) (x[i] + y[i]); break;
-            case 0xf9: z[i] = (uint16_t) (x[i] - y[i]); break;
-            case 0xdd: z[i] = (uint16_t) sat(x[i] + y[i], 0, 65535); break;
-            case 0xd9: z[i] = (uint16_t) sat(x[i] - y[i], 0, 65535); break;
-            case 0xed:
-                z[i] = (uint16_t) sat(
-                    (int16_t) x[i] + (int16_t) y[i], -32768, 32767
-                );
-                break;
-            case 0xe9:
-                z[i] = (uint16_t) sat(
-                    (int16_t) x[i] - (int16_t) y[i], -32768, 32767
-                );
-                break;
-            default: z[i] = 0; break;
+            case 0x75: r.w[i] = x == y ? 0xffff : 0; break;
+            case 0x65: r.w[i] = sx > sy ? 0xffff : 0; break;
+            case 0xfd: r.w[i] = (uint16_t) (x + y); break;
+            case 0xf9: r.w[i] = (uint16_t) (x - y); break;
+            case 0xdd: r.w[i] = (uint16_t) sat(x + y, 0, 65535); break;
+            case 0xd9: r.w[i] = (uint16_t) sat(x - y, 0, 65535); break;
+            case 0xed: r.w[i] = (uint16_t) sat(sx + sy, -32768, 32767); break;
+            case 0xe9: r.w[i] = (uint16_t) sat(sx - sy, -32768, 32767); break;
+            case 0xd5: r.w[i] = (uint16_t) ((uint32_t) x * y); break;
+            case 0xea: r.w[i] = (uint16_t) (sx < sy ? sx : sy); break;
+            case 0xee: r.w[i] = (uint16_t) (sx > sy ? sx : sy); break;
+            case 0xe3: r.w[i] = (uint16_t) ((x + y + 1) >> 1); break;
         }
     }
-    v128 r;
-    memcpy(&r, z, 16);
+#endif
     return r;
 }
 
@@ -217,44 +281,417 @@ static v128 lanes16(v128 a, v128 b, int op) {
  */
 static v128 shift(v128 v, int lw, unsigned n, int kind) {
     v128 r = {{0, 0}};
-    int count = 16 / lw;
-    for (int i = 0; i < count; i++) {
-        uint64_t x = 0;
-        memcpy(&x, (uint8_t*) &v + i * lw, (size_t) lw);
-        uint64_t y;
-        int bits = 8 * lw;
-        if (kind == 0)
-            y = n >= (unsigned) bits ? 0 : x >> n;
-        else if (kind == 2)
-            y = n >= (unsigned) bits ? 0 : x << n;
-        else {
-            int64_t sx = (int64_t) (x << (64 - bits)) >> (64 - bits);
-            y = (uint64_t) (sx >> (n >= (unsigned) bits ? bits - 1 : (int) n));
-        }
-        memcpy((uint8_t*) &r + i * lw, &y, (size_t) lw);
+    unsigned bits = 8u * (unsigned) lw;
+    if (n >= bits) {
+        if (kind != 1) return r;
+        n = bits - 1;
     }
+#if KB_VEC
+    if (lw == 2)
+        r.vw = kind == 0   ? v.vw >> n
+               : kind == 2 ? v.vw << n
+                           : (u16x8) (v.vsw >> n);
+    else if (lw == 4)
+        r.vd = kind == 0   ? v.vd >> n
+               : kind == 2 ? v.vd << n
+                           : (u32x4) (v.vsd >> n);
+    else
+#else
+    if (lw == 2) {
+        for (int i = 0; i < 8; i++)
+            r.w[i] = kind == 0   ? (uint16_t) (v.w[i] >> n)
+                     : kind == 2 ? (uint16_t) (v.w[i] << n)
+                                 : (uint16_t) ((int16_t) v.w[i] >> n);
+    }
+    else if (lw == 4) {
+        for (int i = 0; i < 4; i++)
+            r.d[i] = kind == 0   ? v.d[i] >> n
+                     : kind == 2 ? v.d[i] << n
+                                 : (uint32_t) ((int32_t) v.d[i] >> n);
+    }
+    else
+#endif
+        for (int i = 0; i < 2; i++)
+            r.q[i] = kind == 0   ? v.q[i] >> n
+                     : kind == 2 ? v.q[i] << n
+                                 : (uint64_t) ((int64_t) v.q[i] >> n);
     return r;
 }
 
 static v128 byteshift(v128 v, unsigned n, int left) {
-    uint8_t in[16], out[16] = {0};
-    memcpy(in, &v, 16);
+    v128 r = {{0, 0}};
     if (n > 16) n = 16;
-    for (int i = 0; i < 16; i++) {
-        int from = left ? i - (int) n : i + (int) n;
-        if (from >= 0 && from < 16) out[i] = in[from];
-    }
-    v128 r;
-    memcpy(&r, out, 16);
+    if (left)
+        memcpy(r.b + n, v.b, 16 - n);
+    else
+        memcpy(r.b, v.b + n, 16 - n);
     return r;
 }
 
 static uint32_t lane(v128 v, int i) {
-    return (uint32_t) (v.q[i / 2] >> (32 * (i & 1)));
+    return v.d[i];
 }
 static void setlane(v128* v, int i, uint32_t x) {
-    uint64_t m = 0xffffffffull << (32 * (i & 1));
-    v->q[i / 2] = (v->q[i / 2] & ~m) | ((uint64_t) x << (32 * (i & 1)));
+    v->d[i] = x;
+}
+
+static int16_t sat16(int v) {
+    return (int16_t) (v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+}
+
+/* the destination's pairs fill the low half, the source's the high half */
+static v128 hop(v128 a, v128 b, int lw, int sub, int saturate) {
+    v128 r = {{0, 0}};
+    int half = 8 / lw;
+    for (int h = 0; h < 2; h++) {
+        v128 s = h ? b : a;
+        for (int i = 0; i < half; i++) {
+            if (lw == 2) {
+                int p = (int16_t) s.w[2 * i], n = (int16_t) s.w[2 * i + 1];
+                int v = sub ? p - n : p + n;
+                r.w[h * half + i] = (uint16_t) (saturate ? sat16(v) : v);
+            }
+            else
+                r.d[h * half + i] = sub ? s.d[2 * i] - s.d[2 * i + 1]
+                                        : s.d[2 * i] + s.d[2 * i + 1];
+        }
+    }
+    return r;
+}
+
+/* pmovsx and pmovzx */
+static v128 extend(v128 s, int from, int to, int sign) {
+    v128 r = {{0, 0}};
+    for (int i = 0; i < 16 / to; i++) {
+        uint64_t v = 0;
+        memcpy(&v, s.b + i * from, (size_t) from);
+        if (sign)
+            v = (uint64_t) ((int64_t) (v << (64 - 8 * from)) >>
+                            (64 - 8 * from));
+        memcpy(r.b + i * to, &v, (size_t) to);
+    }
+    return r;
+}
+
+/* modes 0 nearest even, 1 down, 2 up, 3 toward zero; a NaN comes back quieted
+ */
+static uint64_t round64(uint64_t a, int mode) {
+    double v = d(a);
+    if (isnan(v)) return a | (1ull << 51);
+    return q(
+        mode == 0   ? nearbyint(v)
+        : mode == 1 ? floor(v)
+        : mode == 2 ? ceil(v)
+                    : trunc(v)
+    );
+}
+static uint32_t round32(uint32_t a, int mode) {
+    float v = f(a);
+    if (isnan(v)) return a | (1u << 22);
+    return u(
+        mode == 0   ? nearbyintf(v)
+        : mode == 1 ? floorf(v)
+        : mode == 2 ? ceilf(v)
+                    : truncf(v)
+    );
+}
+
+/* the carry-less product of two 64-bit values */
+static v128 clmul(uint64_t a, uint64_t b) {
+    uint64_t lo = 0, hi = 0;
+    for (int i = 0; i < 64; i++) {
+        uint64_t m = -((b >> i) & 1);
+        lo ^= (a << i) & m;
+        if (i) hi ^= (a >> (64 - i)) & m;
+    }
+    return (v128){{lo, hi}};
+}
+
+/* imm bits 24 to 31 hold the third opcode byte; the low byte is 0x38 or 0x3a,
+   or ptest 0x2e, pextr 0x7e and pinsr 0xc4, which the lifter knows effects of
+ */
+static int sse4(struct kb_cpu* cpu, const struct kb_ins* x, int op, int ext) {
+    int op3 = (int) ((x->imm >> 24) & 0xff);
+    int esc = op == 0x38 || op == 0x2e ? 0x38 : 0x3a;
+    uint64_t* dst = cpu->x[x->a & 15];
+    v128 dv, s, r = {{0, 0}};
+    memcpy(&dv, dst, 16);
+#define PUT(v)                                                                 \
+    do {                                                                       \
+        if (!cpu->fault) memcpy(dst, &(v), 16);                                \
+    } while (0)
+    if (esc == 0x38) {
+        if ((op3 >= 0x20 && op3 <= 0x25) || (op3 >= 0x30 && op3 <= 0x35)) {
+            static const uint8_t from[6] = {1, 1, 1, 2, 2, 4},
+                                 to[6] = {2, 4, 8, 4, 8, 8};
+            int k = op3 & 7;
+            s = xload(cpu, x, 16 / to[k] * from[k]);
+            r = extend(s, from[k], to[k], op3 < 0x30);
+            PUT(r);
+            return 0;
+        }
+        s = xload(cpu, x, 16);
+        switch (op3) {
+            case 0x00:
+#if KB_VEC && defined(__wasm_simd128__)
+                r.vb = (u8x16) __builtin_wasm_swizzle_i8x16(
+                    (i8x16) dv.vb, (i8x16) (s.vb & 0x8f)
+                );
+#else
+                for (int i = 0; i < 16; i++)
+                    r.b[i] = s.b[i] & 0x80 ? 0 : dv.b[s.b[i] & 15];
+#endif
+                break;
+            case 0x01: r = hop(dv, s, 2, 0, 0); break;
+            case 0x02: r = hop(dv, s, 4, 0, 0); break;
+            case 0x03: r = hop(dv, s, 2, 0, 1); break;
+            case 0x05: r = hop(dv, s, 2, 1, 0); break;
+            case 0x06: r = hop(dv, s, 4, 1, 0); break;
+            case 0x07: r = hop(dv, s, 2, 1, 1); break;
+            case 0x04: /* pmaddubsw: dst unsigned bytes, src signed */
+                for (int i = 0; i < 8; i++)
+                    r.w[i] = (uint16_t) sat16(
+                        dv.b[2 * i] * (int8_t) s.b[2 * i] +
+                        dv.b[2 * i + 1] * (int8_t) s.b[2 * i + 1]
+                    );
+                break;
+            case 0x08:
+                for (int i = 0; i < 16; i++) {
+                    int8_t m = (int8_t) s.b[i];
+                    r.b[i] = m < 0 ? (uint8_t) -dv.b[i] : m ? dv.b[i] : 0;
+                }
+                break;
+            case 0x09:
+                for (int i = 0; i < 8; i++) {
+                    int16_t m = (int16_t) s.w[i];
+                    r.w[i] = m < 0 ? (uint16_t) -dv.w[i] : m ? dv.w[i] : 0;
+                }
+                break;
+            case 0x0a:
+                for (int i = 0; i < 4; i++) {
+                    int32_t m = (int32_t) s.d[i];
+                    r.d[i] = m < 0 ? -dv.d[i] : m ? dv.d[i] : 0;
+                }
+                break;
+            case 0x0b:
+                for (int i = 0; i < 8; i++)
+                    r.w[i] = (uint16_t) (((((int32_t) (int16_t) dv.w[i] *
+                                            (int16_t) s.w[i]) >>
+                                           14) +
+                                          1) >>
+                                         1);
+                break;
+            case 0x10:
+                for (int i = 0; i < 16; i++)
+                    r.b[i] = cpu->x[0][i / 8] >> (8 * (i & 7) + 7) & 1
+                                 ? s.b[i]
+                                 : dv.b[i];
+                break;
+            case 0x14:
+                for (int i = 0; i < 4; i++)
+                    r.d[i] = cpu->x[0][i / 2] >> (32 * (i & 1) + 31) & 1
+                                 ? s.d[i]
+                                 : dv.d[i];
+                break;
+            case 0x15:
+                for (int i = 0; i < 2; i++)
+                    r.q[i] = cpu->x[0][i] >> 63 ? s.q[i] : dv.q[i];
+                break;
+            case 0x17: /* ptest */
+            {
+                if (cpu->fault) return 0;
+                cpu->n = cpu->v = cpu->p = 0;
+                cpu->z = !((dv.q[0] & s.q[0]) | (dv.q[1] & s.q[1]));
+                cpu->c = !((~dv.q[0] & s.q[0]) | (~dv.q[1] & s.q[1]));
+                return 0;
+            }
+            case 0x1c:
+                for (int i = 0; i < 16; i++) {
+                    int8_t v = (int8_t) s.b[i];
+                    r.b[i] = (uint8_t) (v < 0 ? -v : v);
+                }
+                break;
+            case 0x1d:
+                for (int i = 0; i < 8; i++) {
+                    int v = (int16_t) s.w[i];
+                    r.w[i] = (uint16_t) (v < 0 ? -v : v);
+                }
+                break;
+            case 0x1e:
+                for (int i = 0; i < 4; i++) {
+                    int32_t v = (int32_t) s.d[i];
+                    r.d[i] = v < 0 ? 0u - (uint32_t) v : (uint32_t) v;
+                }
+                break;
+            case 0x28:
+                for (int i = 0; i < 2; i++)
+                    r.q[i] = (uint64_t) ((int64_t) (int32_t) dv.d[2 * i] *
+                                         (int32_t) s.d[2 * i]);
+                break;
+            case 0x29:
+                for (int i = 0; i < 2; i++)
+                    r.q[i] = dv.q[i] == s.q[i] ? ~0ull : 0;
+                break;
+            case 0x2b: /* packusdw */
+                for (int i = 0; i < 8; i++) {
+                    int32_t v = (int32_t) (i < 4 ? dv.d[i] : s.d[i - 4]);
+                    r.w[i] = (uint16_t) (v < 0 ? 0 : v > 65535 ? 65535 : v);
+                }
+                break;
+            case 0x38:
+                for (int i = 0; i < 16; i++)
+                    r.b[i] =
+                        (int8_t) dv.b[i] < (int8_t) s.b[i] ? dv.b[i] : s.b[i];
+                break;
+            case 0x3c:
+                for (int i = 0; i < 16; i++)
+                    r.b[i] =
+                        (int8_t) dv.b[i] > (int8_t) s.b[i] ? dv.b[i] : s.b[i];
+                break;
+            case 0x3a:
+                for (int i = 0; i < 8; i++)
+                    r.w[i] = dv.w[i] < s.w[i] ? dv.w[i] : s.w[i];
+                break;
+            case 0x3e:
+                for (int i = 0; i < 8; i++)
+                    r.w[i] = dv.w[i] > s.w[i] ? dv.w[i] : s.w[i];
+                break;
+            case 0x39:
+                for (int i = 0; i < 4; i++)
+                    r.d[i] =
+                        (int32_t) dv.d[i] < (int32_t) s.d[i] ? dv.d[i] : s.d[i];
+                break;
+            case 0x3d:
+                for (int i = 0; i < 4; i++)
+                    r.d[i] =
+                        (int32_t) dv.d[i] > (int32_t) s.d[i] ? dv.d[i] : s.d[i];
+                break;
+            case 0x3b:
+                for (int i = 0; i < 4; i++)
+                    r.d[i] = dv.d[i] < s.d[i] ? dv.d[i] : s.d[i];
+                break;
+            case 0x3f:
+                for (int i = 0; i < 4; i++)
+                    r.d[i] = dv.d[i] > s.d[i] ? dv.d[i] : s.d[i];
+                break;
+            case 0x40:
+                for (int i = 0; i < 4; i++) r.d[i] = dv.d[i] * s.d[i];
+                break;
+            default: return -1;
+        }
+        PUT(r);
+        return 0;
+    }
+    /* 0f 3a */
+    switch (op3) {
+        case 0x14:
+        case 0x15:
+        case 0x16:
+        case 0x17: /* pextrb pextrw pextrd pextrq extractps */
+        {
+            int bytes = op3 == 0x14                ? 1
+                        : op3 == 0x15              ? 2
+                        : op3 == 0x16 && x->w == 8 ? 8
+                                                   : 4;
+            uint64_t v = bytes == 1   ? dv.b[ext & 15]
+                         : bytes == 2 ? dv.w[ext & 7]
+                         : bytes == 4 ? dv.d[ext & 3]
+                                      : dv.q[ext & 1];
+            if (x->c & 0x80)
+                kb_store(cpu, cpu->r[x->b], v, bytes);
+            else
+                cpu->r[x->c & 15] = v;
+            return 0;
+        }
+        case 0x20:
+        case 0x22: /* pinsrb pinsrd pinsrq */
+        {
+            int bytes = op3 == 0x20 ? 1 : x->w == 8 ? 8 : 4;
+            uint64_t v = gpr_or_mem(cpu, x, bytes);
+            if (cpu->fault) return 0;
+            r = dv;
+            if (bytes == 1)
+                r.b[ext & 15] = (uint8_t) v;
+            else if (bytes == 4)
+                r.d[ext & 3] = (uint32_t) v;
+            else
+                r.q[ext & 1] = v;
+            PUT(r);
+            return 0;
+        }
+        case 0x21: /* insertps */
+        {
+            s = xload(cpu, x, 4);
+            uint32_t v = s.d[x->c & 0x80 ? 0 : (ext >> 6) & 3];
+            r = dv;
+            r.d[(ext >> 4) & 3] = v;
+            for (int i = 0; i < 4; i++)
+                if ((ext >> i) & 1) r.d[i] = 0;
+            PUT(r);
+            return 0;
+        }
+        case 0x0a: /* roundss */
+        case 0x0b: /* roundsd */
+        {
+            int mode = ext & 4 ? (int) (cpu->mxcsr >> 13) & 3 : ext & 3;
+            s = xload(cpu, x, op3 == 0x0a ? 4 : 8);
+            r = dv;
+            if (op3 == 0x0a)
+                r.d[0] = round32(s.d[0], mode);
+            else
+                r.q[0] = round64(s.q[0], mode);
+            PUT(r);
+            return 0;
+        }
+        case 0x08: /* roundps */
+        case 0x09: /* roundpd */
+        {
+            int mode = ext & 4 ? (int) (cpu->mxcsr >> 13) & 3 : ext & 3;
+            s = xload(cpu, x, 16);
+            if (op3 == 0x08)
+                for (int i = 0; i < 4; i++) r.d[i] = round32(s.d[i], mode);
+            else
+                for (int i = 0; i < 2; i++) r.q[i] = round64(s.q[i], mode);
+            PUT(r);
+            return 0;
+        }
+        case 0x0c:
+        case 0x0d:
+        case 0x0e:
+        case 0x0f:
+        case 0x44: break;
+        default: return -1;
+    }
+    s = xload(cpu, x, 16);
+    switch (op3) {
+        case 0x0c:
+            for (int i = 0; i < 4; i++)
+                r.d[i] = (ext >> i) & 1 ? s.d[i] : dv.d[i];
+            break;
+        case 0x0d:
+            for (int i = 0; i < 2; i++)
+                r.q[i] = (ext >> i) & 1 ? s.q[i] : dv.q[i];
+            break;
+        case 0x0e:
+            for (int i = 0; i < 8; i++)
+                r.w[i] = (ext >> i) & 1 ? s.w[i] : dv.w[i];
+            break;
+        case 0x0f: /* palignr: dst:src shifted right by ext bytes */
+        {
+            uint8_t t[32];
+            memcpy(t, s.b, 16);
+            memcpy(t + 16, dv.b, 16);
+            for (int i = 0; i < 16; i++) r.b[i] = i + ext < 32 ? t[i + ext] : 0;
+            break;
+        }
+        default: /* pclmulqdq: bit 0 picks the destination's qword, bit 4 the
+                    source's */
+            r = clmul(dv.q[ext & 1], s.q[(ext >> 4) & 1]);
+            break;
+    }
+    PUT(r);
+    return 0;
+#undef PUT
 }
 
 /** one SSE/SSE2 instruction; 0, or -1 for one katybug does not know */
@@ -262,6 +699,8 @@ int kb_sse(struct kb_cpu* cpu, const struct kb_ins* x) {
     int pre = (int) ((x->imm >> 8) & 0xff), op = (int) (x->imm & 0xff),
         ext = (int) ((x->imm >> 16) & 0xff);
     int rex_w = x->w == 8;
+    if ((x->imm >> 24) & 0xff || op == 0x38 || op == 0x3a)
+        return sse4(cpu, x, op, ext);
     uint64_t* dst = cpu->x[x->a & 15];
     v128 dv;
     memcpy(&dv, dst, 16);
@@ -578,7 +1017,14 @@ int kb_sse(struct kb_cpu* cpu, const struct kb_ins* x) {
         case 0xec:
         case 0xed:
         case 0xd4:
-        case 0xfb: {
+        case 0xfb:
+        case 0xd5:
+        case 0xe0:
+        case 0xe3:
+        case 0xe4:
+        case 0xe5:
+        case 0xea:
+        case 0xee: {
             if (pre != 0x66) return -1;
             v128 s = xload(cpu, x, 16), r;
             if (op == 0xd4 || op == 0xfb)
@@ -588,7 +1034,9 @@ int kb_sse(struct kb_cpu* cpu, const struct kb_ins* x) {
                 r = lanes32(dv, s, op);
             else if (
                 op == 0x65 || op == 0x75 || op == 0xf9 || op == 0xfd ||
-                op == 0xd9 || op == 0xdd || op == 0xe9 || op == 0xed
+                op == 0xd9 || op == 0xdd || op == 0xe9 || op == 0xed ||
+                op == 0xd5 || op == 0xe3 || op == 0xe4 || op == 0xe5 ||
+                op == 0xea || op == 0xee
             )
                 r = lanes16(dv, s, op);
             else
@@ -596,6 +1044,38 @@ int kb_sse(struct kb_cpu* cpu, const struct kb_ins* x) {
             PUT(r);
             return 0;
         }
+        case 0xf5: /* pmaddwd */
+        {
+            if (pre != 0x66) return -1;
+            v128 s = xload(cpu, x, 16), r;
+            for (int i = 0; i < 4; i++)
+                r.d[i] = (uint32_t) ((int64_t) (int16_t) dv.w[2 * i] *
+                                         (int16_t) s.w[2 * i] +
+                                     (int64_t) (int16_t) dv.w[2 * i + 1] *
+                                         (int16_t) s.w[2 * i + 1]);
+            PUT(r);
+            return 0;
+        }
+        case 0xf6: /* psadbw */
+        {
+            if (pre != 0x66) return -1;
+            v128 s = xload(cpu, x, 16), r;
+            for (int h = 0; h < 2; h++) {
+                uint64_t sum = 0;
+                for (int i = 0; i < 8; i++) {
+                    int a = dv.b[8 * h + i], b = s.b[8 * h + i];
+                    sum += (uint64_t) (a > b ? a - b : b - a);
+                }
+                r.q[h] = sum;
+            }
+            PUT(r);
+            return 0;
+        }
+        case 0x2b:
+        case 0xe7: /* movntps movntpd movntdq */
+            if (!(x->c & 0x80) || (op == 0xe7 && pre != 0x66)) return -1;
+            xstore(cpu, x, dv, 16);
+            return 0;
         case 0x6e: /* movd, movq xmm, r/m */
         {
             if (pre != 0x66) return -1;
