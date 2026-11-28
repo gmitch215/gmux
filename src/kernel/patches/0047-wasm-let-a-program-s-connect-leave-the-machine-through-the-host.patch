@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] wasm: let a program's connect leave the machine through the
+ host
+
+A connect to an address outside the machine failed at the route lookup,
+since the guest has lo only. tcp_v4_connect now sends such a connect to
+a relay listener on loopback and asks the host about the real
+destination through wasm_net_connect, so a refusal is the errno connect
+returns. On a yes the socket stays in SYN_SENT with no SYN sent until
+the host has opened its stream (HN_OUT_UP), which makes a refusal or a
+timeout on the far side the error connect returns too; HN_OUT_FAIL
+names the errno. khostnetd pairs the relay's accepted socket with the
+program's by its peer port and tells the host it may send
+(HN_END_UP); from there the stream is the same relay the listeners use.
+HN_RESET gives the program's socket a reset (a zero linger close)
+where HN_ABORT gives it an end of stream. A program that closes a
+connect the host has not answered is noticed from tcp_close and the
+host is told. Loopback, unspecified, multicast and broadcast
+destinations are not redirected.
+---
+ arch/wasm/kernel/hostnet.c |  333 ++++++++++++++++++++++++++++++++++++++++++---
+ include/linux/hostnet.h    |   19 ++
+ net/ipv4/tcp.c             |    2 
+ net/ipv4/tcp_ipv4.c        |   13 +
+ 4 files changed, 347 insertions(+), 20 deletions(-)
+
+diff --git a/arch/wasm/kernel/hostnet.c b/arch/wasm/kernel/hostnet.c
+--- a/arch/wasm/kernel/hostnet.c
++++ b/arch/wasm/kernel/hostnet.c
+@@ -17,25 +17,33 @@
+ #include <linux/net.h>
+ #include <linux/slab.h>
+ #include <linux/socket.h>
++#include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <linux/tcp.h>
+ #include <net/sock.h>
++#include <net/tcp.h>
+ #include <net/tcp_states.h>
+ #include <asm/irq.h>
+ 
+-/* what the host hands wasm_net_next */
+-enum { HN_OPEN = 1, HN_DATA, HN_SHUT, HN_ABORT, HN_RELEASE };
++/*
++ * what the host hands wasm_net_next. An outbound stream (HN_OUT_UP, HN_OUT_FAIL, HN_RESET) is one a
++ * program's connect started: the host decides the destination in wasm_net_connect, opens it, and says
++ * here whether the program's SYN may go
++ */
++enum { HN_OPEN = 1, HN_DATA, HN_SHUT, HN_ABORT, HN_RELEASE, HN_OUT_UP, HN_OUT_FAIL, HN_RESET };
+ /* what wasm_net_end tells the host: the guest's end is done, or the stream is gone; hold and release
+-   pause and resume the host's events for one stream */
+-enum { HN_END_FIN, HN_END_RESET, HN_END_HOLD, HN_END_RELEASE };
++   pause and resume the host's events for one stream; up says an outbound stream is paired with the
++   program's socket, so the host may send */
++enum { HN_END_FIN, HN_END_RESET, HN_END_HOLD, HN_END_RELEASE, HN_END_UP };
+ 
+ struct hn_event {
+ 	u32 op;
+ 	u32 id;
+-	/* a port for an open, the byte count for data, the token count for a release */
++	/* a port for an open, the byte count for data, the token count for a release, an errno for a failure */
+ 	u32 arg;
+ };
+ 
++extern int wasm_net_connect(unsigned int id, unsigned int daddr, unsigned int dport);
+ extern int wasm_net_listen(unsigned int port, int on);
+ extern int wasm_net_next(struct hn_event *event, void *buf, unsigned int cap);
+ extern int wasm_net_lend(unsigned int id, const void *buf, unsigned int len);
+@@ -52,10 +60,26 @@
+ #define HN_RCVBUF	32768
+ /* chunks one stream moves before the others take a turn */
+ #define HN_BURST	16
++/* connections the relay listener holds before the thread accepts them */
++#define HN_BACKLOG	32
+ 
+ enum { C_WORK, C_UP, C_FIN_OUT, C_WDONE, C_RDONE };
+ 
+ /*
++ * A program's connect the host accepted. The program's socket sits in SYN_SENT with no SYN sent until
++ * the host's stream is open (HN_OUT_UP), so a refusal or a timeout from the far side reaches connect
++ * as the error it is. The socket's destination was rewritten to the relay, whose accepted socket has
++ * the program's port as its peer port: that pairs the two.
++ */
++struct hn_out {
++	struct list_head node;
++	struct sock *sk;
++	u32 id;
++	__be16 sport;
++	bool sent;
++};
++
++/*
+  * A buffer the host may keep: it holds the bytes it was given until it sends a release for the
+  * address. The magic names a live buffer, so a release the host repeats or invents frees nothing
+  */
+@@ -93,6 +117,16 @@
+ /* only khostnetd touches the list */
+ static LIST_HEAD(hn_conns);
+ static DEFINE_MUTEX(hn_start);
++/* outbound connects waiting on the host or on the relay's accept; the thread frees them, a connect adds */
++static LIST_HEAD(hn_outs);
++static DEFINE_SPINLOCK(hn_outs_lock);
++static atomic_t hn_nouts = ATOMIC_INIT(0);
++/* the loopback listener a rewritten connect reaches; hn_relay_port is set before it listens so its own listen is not announced to the host */
++static struct socket *hn_relay;
++static int hn_relay_port;
++static bool hn_relay_ok;
++static unsigned long hn_acceptable;
++static DEFINE_MUTEX(hn_relay_lock);
+ /* buffers the thread reuses before it asks the allocator, the one freed last first so its bytes are still warm */
+ static struct hn_lend *hn_pool[HN_POOL];
+ static unsigned int hn_pooled;
+@@ -201,6 +235,30 @@
+ 	return NULL;
+ }
+ 
++/* the socket calls the thread when it has something to move */
++static void hn_attach(struct hn_conn *c)
++{
++	struct sock *sk = c->sock->sk;
++
++	write_lock_bh(&sk->sk_callback_lock);
++	sk->sk_user_data = c;
++	c->data_ready = sk->sk_data_ready;
++	c->write_space = sk->sk_write_space;
++	c->state_change = sk->sk_state_change;
++	sk->sk_data_ready = hn_work;
++	sk->sk_write_space = hn_work;
++	sk->sk_state_change = hn_work;
++	write_unlock_bh(&sk->sk_callback_lock);
++	list_add_tail(&c->node, &hn_conns);
++}
++
++/* the program's socket gets a reset instead of the end of stream a close gives */
++static void hn_rst(struct hn_conn *c)
++{
++	sock_no_linger(c->sock->sk);
++	hostnet_close(c);
++}
++
+ static void hostnet_open(u32 id, u32 port)
+ {
+ 	struct sockaddr_in addr = {
+@@ -209,7 +267,6 @@
+ 		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+ 	};
+ 	struct hn_conn *c = kzalloc(sizeof(*c), GFP_KERNEL);
+-	struct sock *sk;
+ 	int err;
+ 
+ 	if (!c) {
+@@ -223,19 +280,9 @@
+ 		wasm_net_end(id, HN_END_RESET);
+ 		return;
+ 	}
+-	sk = c->sock->sk;
+-	sock_set_rcvbuf(sk, HN_RCVBUF);
+-	tcp_sock_set_nodelay(sk);
+-	write_lock_bh(&sk->sk_callback_lock);
+-	sk->sk_user_data = c;
+-	c->data_ready = sk->sk_data_ready;
+-	c->write_space = sk->sk_write_space;
+-	c->state_change = sk->sk_state_change;
+-	sk->sk_data_ready = hn_work;
+-	sk->sk_write_space = hn_work;
+-	sk->sk_state_change = hn_work;
+-	write_unlock_bh(&sk->sk_callback_lock);
+-	list_add_tail(&c->node, &hn_conns);
++	sock_set_rcvbuf(c->sock->sk, HN_RCVBUF);
++	tcp_sock_set_nodelay(c->sock->sk);
++	hn_attach(c);
+ 	err = kernel_connect(c->sock, (struct sockaddr_unsized *)&addr, sizeof(addr), O_NONBLOCK);
+ 	if (err && err != -EINPROGRESS) {
+ 		hn_reset(c);
+@@ -278,6 +325,141 @@
+ 	wasm_net_end(c->id, HN_END_HOLD);
+ }
+ 
++static struct hn_out *hn_out_find(u32 id)
++{
++	struct hn_out *p, *found = NULL;
++
++	spin_lock(&hn_outs_lock);
++	list_for_each_entry(p, &hn_outs, node)
++		if (p->id == id) {
++			found = p;
++			break;
++		}
++	spin_unlock(&hn_outs_lock);
++	return found;
++}
++
++static void hn_out_free(struct hn_out *p)
++{
++	spin_lock(&hn_outs_lock);
++	list_del(&p->node);
++	spin_unlock(&hn_outs_lock);
++	atomic_dec(&hn_nouts);
++	sock_put(p->sk);
++	kfree(p);
++}
++
++/* the host's stream is open: the program's SYN goes now, unless the program has given up */
++static void hn_out_up(u32 id)
++{
++	struct hn_out *p = hn_out_find(id);
++	struct sock *sk;
++	int err = 0;
++
++	if (!p || p->sent)
++		return;
++	sk = p->sk;
++	lock_sock(sk);
++	if (sk->sk_state == TCP_SYN_SENT) {
++		err = tcp_connect(sk);
++		if (err)
++			tcp_done_with_error(sk, -err);
++	} else {
++		err = -ECANCELED;
++	}
++	release_sock(sk);
++	if (err) {
++		hn_out_free(p);
++		wasm_net_end(id, HN_END_RESET);
++		return;
++	}
++	p->sent = true;
++}
++
++/* the host could not open the stream: the program's connect fails with the errno it names */
++static void hn_out_fail(u32 id, u32 err)
++{
++	struct hn_out *p = hn_out_find(id);
++	struct sock *sk;
++
++	if (!p || p->sent)
++		return;
++	sk = p->sk;
++	lock_sock(sk);
++	if (sk->sk_state == TCP_SYN_SENT)
++		tcp_done_with_error(sk, err);
++	release_sock(sk);
++	hn_out_free(p);
++}
++
++/* a program closed or interrupted a connect the host has not answered: the host drops its stream */
++static void hn_out_scan(void)
++{
++	for (;;) {
++		struct hn_out *p, *stale = NULL;
++
++		spin_lock(&hn_outs_lock);
++		list_for_each_entry(p, &hn_outs, node)
++			if (!p->sent && READ_ONCE(p->sk->sk_state) != TCP_SYN_SENT) {
++				stale = p;
++				break;
++			}
++		spin_unlock(&hn_outs_lock);
++		if (!stale)
++			return;
++		wasm_net_end(stale->id, HN_END_RESET);
++		hn_out_free(stale);
++	}
++}
++
++/* a connection to the relay is the program's socket whose SYN the host released: pair it by its port */
++static void hn_accept(void)
++{
++	struct socket *sock;
++
++	while (!kernel_accept(hn_relay, &sock, O_NONBLOCK)) {
++		struct sockaddr_in peer;
++		struct hn_out *p, *match = NULL;
++		struct hn_conn *c = NULL;
++
++		if (kernel_getpeername(sock, (struct sockaddr *)&peer) >= 0) {
++			spin_lock(&hn_outs_lock);
++			list_for_each_entry(p, &hn_outs, node)
++				if (p->sent && p->sport == peer.sin_port) {
++					match = p;
++					break;
++				}
++			spin_unlock(&hn_outs_lock);
++		}
++		if (match)
++			c = kzalloc(sizeof(*c), GFP_KERNEL);
++		if (!c) {
++			/* not a connect the host released, or no memory to hold it: the program's socket ends */
++			if (match) {
++				wasm_net_end(match->id, HN_END_RESET);
++				hn_out_free(match);
++			}
++			sock_release(sock);
++			continue;
++		}
++		sock_set_rcvbuf(sock->sk, HN_RCVBUF);
++		tcp_sock_set_nodelay(sock->sk);
++		c->sock = sock;
++		c->id = match->id;
++		set_bit(C_UP, &c->flags);
++		set_bit(C_WORK, &c->flags);
++		hn_attach(c);
++		hn_out_free(match);
++		wasm_net_end(c->id, HN_END_UP);
++	}
++}
++
++static void hn_relay_ready(struct sock *sk)
++{
++	set_bit(0, &hn_acceptable);
++	hn_poke();
++}
++
+ static void hn_events(void)
+ {
+ 	struct hn_event *event = &hn_io->event;
+@@ -288,6 +470,14 @@
+ 			hostnet_open(event->id, event->arg);
+ 			continue;
+ 		}
++		if (event->op == HN_OUT_UP) {
++			hn_out_up(event->id);
++			continue;
++		}
++		if (event->op == HN_OUT_FAIL) {
++			hn_out_fail(event->id, event->arg);
++			continue;
++		}
+ 		if (event->op == HN_RELEASE) {
+ 			hn_release((const u32 *)hn_io->data, min_t(u32, event->arg, HN_BUF / sizeof(u32)));
+ 			continue;
+@@ -302,6 +492,8 @@
+ 			set_bit(C_WORK, &c->flags);
+ 		} else if (event->op == HN_ABORT)
+ 			hostnet_close(c);
++		else if (event->op == HN_RESET)
++			hn_rst(c);
+ 	}
+ }
+ 
+@@ -407,6 +599,10 @@
+ 		__set_current_state(TASK_RUNNING);
+ 		atomic_xchg(&hn_pending, 0);
+ 		hn_events();
++		if (test_and_clear_bit(0, &hn_acceptable))
++			hn_accept();
++		if (atomic_read(&hn_nouts))
++			hn_out_scan();
+ 		/* ponytail: a walk of every stream per wake; a ready list when streams number in the thousands */
+ 		list_for_each_entry_safe(c, next, &hn_conns, node)
+ 			/* the host's interrupt means room in its buffers: a stream holding bytes retries */
+@@ -457,7 +653,106 @@
+ /* a program started or stopped listening on `port` (inet_csk_listen_start and _stop) */
+ void hostnet_listening(unsigned int port, bool on)
+ {
++	/* the relay's own listener is the kernel's, not a program's */
++	if (port && port == READ_ONCE(hn_relay_port))
++		return;
+ 	if (on && hostnet_init())
+ 		return;
+ 	wasm_net_listen(port, on);
++}
++
++static int hn_relay_start(void)
++{
++	struct sockaddr_in addr = {
++		.sin_family = AF_INET,
++		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
++	};
++	struct socket *sock;
++	int err = hostnet_init();
++
++	if (err)
++		return err;
++	mutex_lock(&hn_relay_lock);
++	if (hn_relay_ok)
++		goto out;
++	err = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP, &sock);
++	if (err)
++		goto out;
++	sock_set_rcvbuf(sock->sk, HN_RCVBUF);
++	tcp_sock_set_nodelay(sock->sk);
++	sock->sk->sk_data_ready = hn_relay_ready;
++	err = kernel_bind(sock, (struct sockaddr_unsized *)&addr, sizeof(addr));
++	if (err >= 0)
++		err = kernel_getsockname(sock, (struct sockaddr *)&addr);
++	if (err < 0)
++		goto close;
++	WRITE_ONCE(hn_relay_port, ntohs(addr.sin_port));
++	err = kernel_listen(sock, HN_BACKLOG);
++	if (err) {
++		WRITE_ONCE(hn_relay_port, 0);
++		goto close;
++	}
++	hn_relay = sock;
++	WRITE_ONCE(hn_relay_ok, true);
++	goto out;
++close:
++	sock_release(sock);
++out:
++	mutex_unlock(&hn_relay_lock);
++	return err;
+ }
++
++/*
++ * tcp_v4_connect: a connect to an address outside the machine goes to the relay on loopback instead.
++ * The host decides the real destination (hostnet_outbound), so the machine still has lo only
++ */
++bool hostnet_redirect(struct sockaddr_in *relay, const struct sockaddr_in *dest)
++{
++	__be32 addr = dest->sin_addr.s_addr;
++
++	if (ipv4_is_loopback(addr) || ipv4_is_zeronet(addr) || ipv4_is_multicast(addr) ||
++	    ipv4_is_lbcast(addr))
++		return false;
++	if (!READ_ONCE(hn_relay_ok) && hn_relay_start())
++		return false;
++	relay->sin_family = AF_INET;
++	relay->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	relay->sin_port = htons(READ_ONCE(hn_relay_port));
++	return true;
++}
++
++/*
++ * tcp_v4_connect, where it would send the SYN: the host decides the destination now, so a refusal
++ * is the error connect returns. On a yes the socket stays in SYN_SENT and the host's answer
++ * (HN_OUT_UP or HN_OUT_FAIL) sends the SYN or ends the connect
++ */
++int hostnet_outbound(struct sock *sk, __be32 daddr, __be16 dport)
++{
++	static atomic_t ids = ATOMIC_INIT(0);
++	struct hn_out *p = kzalloc(sizeof(*p), GFP_KERNEL);
++	int err;
++
++	if (!p)
++		return -ENOMEM;
++	/* ids from here on are the kernel's to pick, so the entry exists before the host can answer */
++	p->id = 0x10000000 | (atomic_inc_return(&ids) & 0x0fffffff);
++	p->sport = inet_sk(sk)->inet_sport;
++	sock_hold(sk);
++	p->sk = sk;
++	spin_lock(&hn_outs_lock);
++	list_add_tail(&p->node, &hn_outs);
++	spin_unlock(&hn_outs_lock);
++	atomic_inc(&hn_nouts);
++	err = wasm_net_connect(p->id, ntohl(daddr), ntohs(dport));
++	if (err < 0) {
++		hn_out_free(p);
++		return err;
++	}
++	return 0;
++}
++
++void hostnet_closed(struct sock *sk)
++{
++	if (atomic_read(&hn_nouts))
++		hn_poke();
++}
+diff --git a/include/linux/hostnet.h b/include/linux/hostnet.h
+--- a/include/linux/hostnet.h
++++ b/include/linux/hostnet.h
+@@ -5,14 +5,33 @@
+ 
+ #include <linux/types.h>
+ 
++struct sock;
++struct sockaddr_in;
++
+ #ifdef CONFIG_WASM_HOSTNET
+ void hostnet_listening(unsigned int port, bool on);
+ /* for the host: raise this on the interrupt cpu when it has stream events */
+ int wasm_net_irq(void);
++/* tcp_v4_connect: a connect to a remote address becomes one to the relay, which the host decides */
++bool hostnet_redirect(struct sockaddr_in *relay, const struct sockaddr_in *dest);
++int hostnet_outbound(struct sock *sk, __be32 daddr, __be16 dport);
++/* tcp_close: a connect the host has not answered may have been given up */
++void hostnet_closed(struct sock *sk);
+ #else
+ static inline void hostnet_listening(unsigned int port, bool on)
+ {
+ }
++static inline bool hostnet_redirect(struct sockaddr_in *relay, const struct sockaddr_in *dest)
++{
++	return false;
++}
++static inline int hostnet_outbound(struct sock *sk, __be32 daddr, __be16 dport)
++{
++	return 0;
++}
++static inline void hostnet_closed(struct sock *sk)
++{
++}
+ #endif
+ 
+ #endif /* _LINUX_HOSTNET_H */
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -78,6 +78,7 @@
+ #include <net/rstreason.h>
+ #include <net/psp.h>
+ 
++#include <linux/hostnet.h>
+ #include <linux/inet.h>
+ #include <linux/ipv6.h>
+ #include <linux/stddef.h>
+@@ -227,7 +228,10 @@
+ 	struct ip_options_rcu *inet_opt;
+ 	struct net *net = sock_net(sk);
+ 	__be16 orig_sport, orig_dport;
++	struct sockaddr_in hn_relay;
+ 	__be32 daddr, nexthop;
++	__be32 hn_daddr = 0;
++	__be16 hn_dport = 0;
+ 	struct flowi4 *fl4;
+ 	struct rtable *rt;
+ 	int err;
+@@ -238,6 +242,12 @@
+ 	if (usin->sin_family != AF_INET)
+ 		return -EAFNOSUPPORT;
+ 
++	if (hostnet_redirect(&hn_relay, usin)) {
++		hn_daddr = usin->sin_addr.s_addr;
++		hn_dport = usin->sin_port;
++		usin = &hn_relay;
++	}
++
+ 	nexthop = daddr = usin->sin_addr.s_addr;
+ 	inet_opt = rcu_dereference_protected(inet->inet_opt,
+ 					     lockdep_sock_is_held(sk));
+@@ -342,7 +352,8 @@
+ 	if (err)
+ 		goto failure;
+ 
+-	err = tcp_connect(sk);
++	/* a connect to the host's destination leaves SYN_SENT when the host answers */
++	err = hn_daddr ? hostnet_outbound(sk, hn_daddr, hn_dport) : tcp_connect(sk);
+ 
+ 	if (err)
+ 		goto failure;
+diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -246,6 +246,7 @@
+ #include <crypto/md5.h>
+ #include <crypto/utils.h>
+ #include <linux/kernel.h>
++#include <linux/hostnet.h>
+ #include <linux/module.h>
+ #include <linux/types.h>
+ #include <linux/fcntl.h>
+@@ -3313,6 +3314,7 @@
+ 	release_sock(sk);
+ 	if (!sk->sk_net_refcnt)
+ 		inet_csk_clear_xmit_timers_sync(sk);
++	hostnet_closed(sk);
+ 	sock_put(sk);
+ }
+ EXPORT_SYMBOL(tcp_close);
+-- 
+2.43.0
+
