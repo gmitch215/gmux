@@ -1663,6 +1663,22 @@ void kb_count_report(struct kb_cpu* cpu) {
             rmaps += (uint64_t) n;
         }
     #endif
+    /* a region counts its own blocks, so only the interpreter's runs are
+     * residue */
+    const char* rpath = getenv("KATYBUG_RESIDUE");
+    FILE* rf = rpath ? fopen(rpath, "w") : NULL;
+    for (int h = 0; rf && h < 4096; h++)
+        for (struct kb_block* b = cpu->cache[h]; b; b = b->chain) {
+            if (!b->runs) continue;
+    #ifdef KB_AOT
+            if (b->aot) continue;
+    #endif
+            fprintf(
+                rf, "residue %llx %llu %d\n", (unsigned long long) b->pc,
+                (unsigned long long) b->runs, b->insns
+            );
+        }
+    if (rf) fclose(rf);
     /* a file, not stderr: coreutils closes its stderr on the way out */
     FILE* f = fopen(getenv("KATYBUG_COUNT"), "a");
     if (!f) return;
@@ -1722,6 +1738,12 @@ void kb_count_report(struct kb_cpu* cpu) {
 }
 #endif
 
+#ifdef KB_AOT
+/* set by a lifted table site that left on a miss: the next block runs in the
+ * interpreter, so the instruction is not taken by the same region again */
+int kb_aot_miss;
+#endif
+
 /** runs the guest until it exits; the exit status (128 + a signal when one
  * ended it) */
 int kb_run(struct kb_cpu* cpu) {
@@ -1729,6 +1751,9 @@ int kb_run(struct kb_cpu* cpu) {
     int fuel = 0;
 #endif
     int slice = 0;
+#ifdef KB_AOT
+    int restart = 0;
+#endif
     struct kb_block* prev = NULL;
     while (KB_CK(ck_exit) || !cpu->exited) {
         struct kb_block* b = next_block(cpu, prev);
@@ -1785,8 +1810,11 @@ int kb_run(struct kb_cpu* cpu) {
         }
 #endif
 #ifdef KB_AOT
-        if (b->aot) KB_SYNC(cpu); /* lifted code keeps the flag bits itself */
-        uint64_t next = b->aot ? b->aot(cpu, b->pc) : step(cpu, b);
+        int lifted = b->aot && !restart;
+        if (lifted) KB_SYNC(cpu); /* lifted code keeps the flag bits itself */
+        uint64_t next = lifted ? b->aot(cpu, b->pc) : step(cpu, b);
+        restart = kb_aot_miss;
+        kb_aot_miss = 0;
 #else
         uint64_t next = step(cpu, b);
 #endif

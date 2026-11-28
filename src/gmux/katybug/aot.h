@@ -205,7 +205,7 @@ struct aot_stat {
     uint64_t win_enter, win_acc, chk_acc, grp_acc, cont, polls;
     uint64_t ep_in, ep_slow, ep_back;
     uint64_t win_idx, win_slow, win_fail, reval;
-    uint64_t flat_hit, flat_sync;
+    uint64_t flat_hit, flat_sync, flat_miss;
 };
 static struct aot_stat aot_stat;
     #define AOT_STAT(f, n) (aot_stat.f += (n))
@@ -216,18 +216,23 @@ static struct aot_stat aot_stat;
     #define AOT_NOTE(polled) ((void) 0)
     #define AOT_NOTE_EP(back) ((void) 0)
 #endif
+/* lift.ts --flatexit: a table site that misses leaves the region at its
+   instruction with this set, and run.c runs that instruction in the
+   interpreter before it takes a lifted entry again (defined in run.c) */
+extern int kb_aot_miss;
 /* -DAOT_CLASS (lifted with --classes): each access reports its kind (0 window,
-   1 group, 2 checked, 3 slot held in a local, 4 frame window), load or store
+   1 group, 2 checked, 3 slot held in a local, 4 frame window, 5 table site
+   that leaves on a miss), load or store
    and the mapping it lands in; the tally is appended to $KATYBUG_COUNT at exit
  */
 #ifdef AOT_CLASS
 struct aot_cls_row {
-    uint64_t start, end, n[5][2], straddle[5][2], cross[5][2];
+    uint64_t start, end, n[6][2], straddle[6][2], cross[6][2];
     int prot, bits;
 };
 static struct aot_cls_row aot_cls_rows[256];
 static int aot_cls_nrows;
-static uint64_t aot_cls_none[5][2];
+static uint64_t aot_cls_none[6][2];
 /* one entry per load or store the lifter emitted (its site id, counted in
    emission order, so a second lift with the same flags numbers them the same):
    accesses, those on the page of the site's previous access, those at the
@@ -282,7 +287,9 @@ __attribute__((destructor)) static void aot_cls_report(void) {
     const char* path = getenv("KATYBUG_COUNT");
     FILE* f = path ? fopen(path, "a") : NULL;
     if (!f) return;
-    for (int k = 0; k < 5; k++)
+    const char* min = getenv("KATYBUG_SITE_MIN");
+    uint64_t at_least = min ? strtoull(min, NULL, 10) : 1000;
+    for (int k = 0; k < 6; k++)
         for (int s = 0; s < 2; s++) {
             if (aot_cls_none[k][s])
                 fprintf(
@@ -307,7 +314,7 @@ __attribute__((destructor)) static void aot_cls_report(void) {
             }
         }
     for (int i = 0; i < 1 << 16; i++)
-        if (aot_sites[i].n >= 1000)
+        if (aot_sites[i].n >= at_least)
             fprintf(
                 f,
                 "katybug site: id %d kind %d st %d w %d n %llu page %llu "
@@ -560,9 +567,10 @@ __attribute__((destructor)) static void aot_stat_report(void) {
         (unsigned long long) aot_stat.reval
     );
     fprintf(
-        f, "katybug flat: hit %llu sync %llu\n",
+        f, "katybug flat: hit %llu sync %llu miss %llu\n",
         (unsigned long long) aot_stat.flat_hit,
-        (unsigned long long) aot_stat.flat_sync
+        (unsigned long long) aot_stat.flat_sync,
+        (unsigned long long) aot_stat.flat_miss
     );
     fclose(f);
 }
