@@ -1993,6 +1993,48 @@ counted in 1 MiB pieces). The CI toolchain gate (Katybug's `run.sh` with clang 1
 24.04 image) reads 718 PASS 0 FAIL on the final tree, equal to the Mac; the digest and inflate gates read
 98 ok and 692 cases equal, 334 taken, on Debian and Alpine.
 
+### Final Tree, Bash Lift and Outbound Connect (Nov. 28)
+
+Same instruments and host as the previous section: paisley-park, Node v26.10.0 [30] (V8 14.6.202.34
+[13]), the same program natively on the same box, and no sample dropped for its quiet reading. The box
+never read quiet in this stretch (a shared engine held a core in every sample, load 3 to 22), so every
+ratio below keeps every sample, and the `q <= 1.1` form is empty in every table. Kernel base is mainline
+Linux 7.3 [1] with patches 0001 to 0047 and 0050 (0046 seals memfds on ramfs, 0047 lets a guest `connect()`
+leave the machine through the host, 0050 answers a missing name in a ramfs or tmpfs directory from the
+dentry cache and is off by default).
+
+| measurement | figure | instrument |
+| --- | --- | --- |
+| coreutils `make check` [9] on the final tree, complete test tree | **353** PASS, 90 FAIL, 52 SKIP, 13 ERROR, 8 TIMEOUT of 516 at 1,200 pages and **348** PASS at 800 pages, against native's 361; the previous pin's 7.0-base build passed 340 at 1,200 pages; 73 `page allocation failure` lines in each run, the largest request 4,198,400 B, its source not named | `tests/suites/coreutils-gmux.ts`, load 12 to 22 |
+| BusyBox's own testsuite [4] | **900** of 942 in a machine against **900** of 940 natively, two runs each, no status moved; 8 differing names (4 native environment, 4 network) | `tests/suites/busybox.sh` |
+| the region module's guest memory | **2,207,712 B** for the module against **176,544 B** for the default build; per-workload tables 224,544 (gzip single), 253,216 (bzip2), 316,416 (sqlite) and 1,943,216 (bash); no single table passes coreutils (800 pages: 81 and 106 PASS against 324 for the default); the module's isolate charge was not read (the Free token cannot read the Durable Object meter) | `dylink.0` memory sections, coreutils cells |
+| Bash with leaf cloning | V8 `r` **31.5 to 31.9** against 33.7 (tree over control 0.927 to 0.945, intervals exclude 1), x86 **12.50** against 13.28; 6.76 M of 15.95 M region entries removed (42.4%), +153,437 B (+2.3%); 2.48 M entries (15.5%) sit in host-kernel blocks that cannot be cloned; 136 samples, 135 above 0.5 | `experiments/aot-oracle`, V8 under Node |
+| Bash's representation step | the same source built as `wasm32` reads 1.58 of the x86 binary (run 6), so the lift's 31.5 to 33.7 is mostly representation; with every entry removed at the measured 29.3 ns the V8 `r` would still be near 29 (inferred from the per-entry cost) | as above |
+| a guarded residual for Bash's `while` loop | **0.24 to 0.26** of the native binary on V8 (input 1; 0.63 for input 2, interval 0.47 to 0.90 and 0.43 to 1.04) and **0.104** on x86; 99.6% to 99.8% of the lifted interpreter's time removed; exact on 107 cases and 250 random loops, one mutant per guard fails a named case; one construct, not in the shipped build | 286 of 286 samples kept |
+| the instructions the lift leaves interpreted (cold census) | gzip 852,495 of 736,676,229 (0.12%), sqlite 5,608,353 of 2,260,557,239 (0.25%; 1,305,353 after one published residue region) and bash 10,501,087 of 1,246,296,731 (0.84%, all but 24 in two host-kernel blocks); an instruction share, not a time bound | guest instruction counts, `experiments/aot-oracle` |
+| a flat-table exit form | gzip **8.6% to 10.2%** under the flat table, sqlite **22% to 23%** over it when the census came from a different host (2,000,000 native misses against 0 with a matching census); 192 samples | `experiments/aot-oracle` |
+| a guest `connect()` | an allowed IP literal returns the same 488 bytes as native (sha256 `36b027fd...`, equal to three native fetches) under Node and on a deployed Free Worker; default deny with an allow list; 16 of 16 probes in three modes, failing without the patch | `tests/c/outbound.c`, one Free deploy |
+| curl's local suite [12] with guest TLS | OpenSSL 3.3.2 [34] and stunnel 5.75 [35]: 31 of 31 chosen HTTPS cases; the whole local suite 754 OK, 4 FAIL, 3 SKIP of 761 against 761 OK natively, wall ratio 1.023 (1.016 to 1.032, n = 3), a run limited by the suite's own waits (native 130 s at 2 cpus, 138 s at 8) rather than by compute | `runtests.pl`, 16 samples |
+| Lua's suite [8] (5.4.7) | 30 of 32 files on both arms with different failures; the 0.014 wall ratio compares a machine against a native run the kernel kills at 12 GB and is not a speed figure | `tests/suites/lua.sh` |
+| the digest tools on the host, `r` against the pinned static coreutils 9.5 [9] (the same control as above; this run's results name it as `ubin/coreutils` and carry no new `--version` reading) | md5sum host **1.12**, b2sum host **1.34** (0 of 5 rounds at or under 1.0); the b2sum kernel arm **2.16** and its host arm **1.23** on eight 64 MiB files; every digest equals native's | `experiments/string-kernels` |
+| a SIMD decoder | the instruction corpus reads 35,180 of 35,180 cases equal to native (32,173 before); ChaCha20 as 128-bit lanes over its scalar form 0.792 (all samples) and 0.797 [0.784, 0.839] paired | `tests/c/katybug/ops.sh`, `experiments/simd` |
+| Katybug's energy per job | **108 to 330** times native's joules on five arms by six workloads, three kept samples per cell; within 10% of the earlier table | RAPL `energy_uj`, `experiments/energy` |
+| the post-restore OOM kill | 11 of 24 runs killed with the `ksoftirqd` priority loop removed against 0 of 24 with it (Fisher two-sided p 0.00022); the fix arm still shows an RCU grace-period stall in 2 of 24 runs, no kill | `experiments/staged-init` |
+
+Deployed on Free [3] (the final tree): `survive` at N 24,000,000 passed 3 of 3 (READY 441.5 to 486.1 s, 7
+to 10 checkpoints and one restore each, against 2 of 3 on the previous build); a borrowing check and the
+`softirq`, `zerodata`, `mmleak` and `flat` probes pass; `taskcap` fails as it did before (its end marker
+never arrives in 73 requests); the sha256 cells did not run, because a machine of 2,400 pages is replaced
+after boot in 9 of 9 sequences on the staged build while 1,200 pages holds. Eleven deploys were used and
+each was torn down to the account's empty baseline.
+
+The guest clock lags host time by 4,706 to 4,841 ms at the end of a 5,000 ms turn in the sqlite cell
+(2 of 2 runs) and by 1,399 and 5,027 ms in 2 of 9 configure runs, and a virtual clock arm is worse (8,969
+to 15,046 ms); the idle clamp leads host time by 995 to 1,005 ms in all three arms. The platform pages
+re-read on Nov. 28 [3] give 128 MB per isolate on the Workers limits page (JavaScript heap and WebAssembly
+allocations), no per-isolate figure on the Durable Objects limits page, 30 s of CPU per event configurable
+to 5 minutes, and 50 subrequests a request on Free.
+
 ### Idle Machine, 24 Hours
 
 On Free (STUDENT account, 37 hours read, 24 hours tabulated) the idle machine used 47 requests,
@@ -2920,12 +2962,22 @@ taken on that pin. `src/sources.json` now pins branch wasm-7.3 of gmitch215/linu
 (commit c03c1a14507dfaf8b856c2608f9ac216021fc222), plus the port's 7.3 adaptations. [Online]. Available:
 https://github.com/joelseverin/linux
 
-[2] WebAssembly Community Group, "WebAssembly Specification," W3C, n.d. [Online]. Available:
-https://webassembly.github.io/spec/
+[2] WebAssembly Community Group, "WebAssembly Specification," Release 3.0 (2026-11-25), W3C. [Online].
+Available: https://webassembly.github.io/spec/core/ (the page's title and version line read through a
+fetch tool's extraction, accessed Nov. 28, 2026; the specification's text was not read in full for this
+entry)
 
-[3] Cloudflare, Inc., "Workers and Durable Objects: platform limits and pricing," Cloudflare Docs, n.d.
-[Online]. Available: https://developers.cloudflare.com/ (the limit and price figures in this report are
-labelled where they were measured instead of read; the pages are not individually identified)
+[3] Cloudflare, Inc., "Limits," Workers, Cloudflare Docs (dateModified 2026-11-25), "Limits," Durable
+Objects (dateModified 2026-11-13) and "Pricing," Durable Objects (dateModified 2026-11-13). [Online].
+Available: https://developers.cloudflare.com/workers/platform/limits/,
+https://developers.cloudflare.com/durable-objects/platform/limits/ and
+https://developers.cloudflare.com/durable-objects/platform/pricing/ (each read through a fetch tool's
+extraction, accessed Nov. 28, 2026: the Workers page gives 128 MB per isolate "including the JavaScript
+heap and WebAssembly allocations", 50 subrequests a request on Free and 10,000 on Paid, 10 ms CPU on Free;
+the Durable Objects limits page states no per-isolate memory figure and lists 30 s of CPU per event,
+configurable to 5 minutes; the pricing page lists 400,000 GB-s a month then $12.50 a million GB-s, and 1
+million requests then $0.15 a million. The limit and price figures in this report are labelled where they
+were measured instead of read)
 
 [4] BusyBox project, "BusyBox," tag 1_36_1, commit 1a64f6a20aaf6ea4dbba68bbfa8cc1ab7e5c57c4, pinned in
 `src/sources.json`, n.d. [Online]. Available: https://git.busybox.net/busybox
@@ -2933,11 +2985,15 @@ labelled where they were measured instead of read; the pages are not individuall
 [5] R. Felker et al., "musl libc," v1.2.5, commit 0784374d561435f7c787a555aeab8ede699ed298, pinned in
 `src/sources.json`, n.d. [Online]. Available: https://git.musl-libc.org/git/musl
 
-[6] WebAssembly Community Group, "JavaScript-Promise Integration (JSPI) proposal," n.d. [Online].
-Available: https://github.com/WebAssembly/js-promise-integration
+[6] WebAssembly Community Group, "JavaScript-Promise Integration (JSPI) proposal," GitHub, commit
+5b247b1026d2f438eefe51914a79f4218cbda9f9 (Jun. 23, 2026, the latest on the default branch when listed;
+the proposal text was not read in full for this entry). [Online]. Available:
+https://github.com/WebAssembly/js-promise-integration (accessed Nov. 28, 2026)
 
-[7] WebAssembly Community Group, "Binaryen: Asyncify pass," n.d. [Online]. Available:
-https://github.com/WebAssembly/binaryen
+[7] WebAssembly Community Group, "Binaryen: Asyncify pass," GitHub, `src/passes/Asyncify.cpp`, last
+changed by commit 74ff1eb9cc8393f16854014667e540a3ba883b97 (Jul. 21, 2026, the latest commit touching
+that file when listed; the file was not read in full for this entry). [Online]. Available:
+https://github.com/WebAssembly/binaryen (accessed Nov. 28, 2026)
 
 [8] R. Ierusalimschy et al., "Lua," version 5.4.7, n.d. [Online]. Available: https://www.lua.org/
 
@@ -3044,3 +3100,11 @@ https://go.dev/dl/ (accessed Oct. 29, 2026)
 [33] TinyGo project, "TinyGo," version 0.44.0 (`tinygo0.44.0.linux-amd64.tar.gz`, 188,295,677 bytes,
 sha256 ed0f45543a49ff2a99120a5a1b8814a0750e1fda1a66f8e2a0a172576134aaf9, equal to the release's
 digest). [Online]. Available: https://github.com/tinygo-org/tinygo/releases (accessed Oct. 29, 2026)
+
+[34] OpenSSL Project, "OpenSSL," version 3.3.2, the guest TLS library curl links in the census (census
+round 79), n.d. [Online]. Available: https://www.openssl.org/ (version taken from the census build record;
+the project page was not read)
+
+[35] M. Trojnara, "stunnel," version 5.75, the TLS terminator in front of the local HTTPS test server, n.d.
+[Online]. Available: https://www.stunnel.org/ (version taken from the census build record; the project
+page was not read)
