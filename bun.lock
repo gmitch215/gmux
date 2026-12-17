@@ -13,7 +13,7 @@
         "@vitest/coverage-istanbul": "^5.0.1",
         "@xterm/xterm": "^6.0.0",
         "binaryen": "^132.0.0",
-        "edgeport": "1.1.0",
+        "edgeport": "1.1.1",
         "fflate": "^0.8.3",
         "marked": "^18.0.14",
         "marked-gfm-heading-id": "^4.1.4",
@@ -199,7 +199,7 @@
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
 
-    "@noble/ciphers": ["@noble/ciphers@2.4.0", "", {}, "sha512-AnjFn0Jv92laAkvMrghlFZq4qQCIN/4DxFV/eooqtC2YTjB7kBeLMS2T9KJX4Dn+ZVXLOwK0lSgqDtx9gvxtiw=="],
+    "@noble/ciphers": ["@noble/ciphers@2.5.0", "", {}, "sha512-8GB6VZwFrAex77/Mu3UBHhoTKxod8lc0yXxoGyhhyp9uXDLBVE4LoIQCJyOcQInmU7s7GcT0jqa3Vm7aTu7Xww=="],
 
     "@oxc-project/types": ["@oxc-project/types@0.151.0", "", {}, "sha512-J1yXrIlNDZVzE3ada310xeAw7nH8yCAyLPuUIsjKatFPmfn5bS1oW+cM+QsGOtVWd5nhSpbwZWx/rue+r5Z+PA=="],
 
@@ -365,7 +365,7 @@
 
     "devlop": ["devlop@1.1.0", "", { "dependencies": { "dequal": "^2.0.0" } }, "sha512-RWmIqhcFf1lRYBvNmr7qTNuyCt/7/ns2jbpp1+PalgE/rDQcBT0fioSMUpJ93irlUhC5hrg4cYqe6U+0ImW0rA=="],
 
-    "edgeport": ["edgeport@1.1.0", "", { "dependencies": { "@noble/ciphers": "^2.2.0", "bcrypt-pbkdf": "^1.0.2" } }, "sha512-RMqGsD6QHXPYc5LSf5uBI5aD9ZZQtIeDwh1cw+yQhOdUfR/OUSWUN3SvigcaLiw2sp1LI6jw5MxrbXYUmMJh+A=="],
+    "edgeport": ["edgeport@1.1.1", "", { "dependencies": { "@noble/ciphers": "^2.5.0", "bcrypt-pbkdf": "^1.0.2" } }, "sha512-5BKZVdWqCBO1ON8zMzrPywk8w/jRA8cfYtCL4youJgCwFz0rxtcKrslLufn4geHMQ14pOp7Hohp03Et/ozUPiQ=="],
 
     "electron-to-chromium": ["electron-to-chromium@1.5.439", "", {}, "sha512-qu6QIPXhsb+CRcAiTMNjR4A1y/7tCYKkKjr5CZXRVih6qkDf79peZ2BpEU3qoDBNCRrcy3Mra3X9nG5oruuA7Q=="],
 
