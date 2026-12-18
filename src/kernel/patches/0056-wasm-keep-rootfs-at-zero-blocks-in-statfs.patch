@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 08:10:00 +0000
+Subject: [PATCH] wasm: keep rootfs at zero blocks in statfs
+
+Linux's ramfs reports zero blocks, so coreutils df leaves rootfs out
+unless -a is given. Patch 0049 made every ramfs report the machine's
+pages, which put rootfs into a plain df. Only rootfs keeps zero blocks;
+other ramfs mounts still report their pages.
+---
+diff --git a/fs/ramfs/inode.c b/fs/ramfs/inode.c
+--- a/fs/ramfs/inode.c
++++ b/fs/ramfs/inode.c
+@@ -258,6 +258,9 @@
+ static int ramfs_statfs(struct dentry *dentry, struct kstatfs *buf)
+ {
+ 	simple_statfs(dentry, buf);
++	/* rootfs keeps zero blocks, as on Linux, so a plain df leaves it out */
++	if (dentry->d_sb->s_type == &rootfs_fs_type)
++		return 0;
+ 	buf->f_blocks = totalram_pages();
+ 	buf->f_bfree = global_zone_page_state(NR_FREE_PAGES);
+ 	buf->f_bavail = buf->f_bfree;
