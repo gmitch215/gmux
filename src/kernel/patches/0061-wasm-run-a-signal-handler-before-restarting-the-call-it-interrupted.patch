@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 13:00:00 -0400
+Subject: [PATCH] wasm: run a signal handler before restarting the call it
+ interrupted
+
+A syscall that sleeps is interrupted by a signal with -ERESTARTSYS, and
+with SA_RESTART set (musl's signal() sets it) the call runs again after
+the handler. The syscall wrapper restarted it in C, in the same entry
+that had just set up the handler's frame, and the host runs a handler
+only when that entry returns. A task blocked in read, recv or wait never
+returned, so its handler never ran: wget -T over a silent peer, and any
+alarm() that ends a blocked read, hung until the call completed on its
+own.
+
+When a handler frame is waiting and the call would restart, the wrapper
+now returns -ERESTARTSYS to the entry stub, which runs the handler
+through the host and then calls the wrapper again with the same
+arguments. Calls that no handler interrupted restart in C as before, and
+-EINTR results (no SA_RESTART, ERESTARTNOHAND) never reach the stub as a
+restart.
+---
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -86,6 +86,12 @@
+ 				default:					\
+ 					restart = false;			\
+ 				}						\
++										\
++				/* a handler is waiting: the host runs it, then restarts the call */ \
++				if (restart && (current_thread_info()->flags & _TIF_DELIVER_SIGNAL)) { \
++					regs->syscall_ret = -ERESTARTSYS;	\
++					restart = false;			\
++				}						\
+ 			} while (restart);					\
+ 		} else {							\
+ 			irqentry_state_t state = irqentry_nmi_enter(regs);	\
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -156,7 +156,14 @@
+ 	 */
+ .endm
+ 
+-.macro WASM_SYSCALL_ASM_FOOT
++.macro WASM_SYSCALL_ASM_FOOT ret
++	/*
++	 * The syscall's return value is on the stack. A -ERESTARTSYS that C returns means a signal
++	 * handler is waiting and the call restarts once it has run, as it would on another
++	 * architecture by returning to the instruction that made the call.
++	 */
++	local.set \ret
++
+ 	/* (The cpuflags have already been restored in C.) */
+ 
+ 	/*  __user_stack_pointer = current_pt_regs()->stack_pointer */
+@@ -194,6 +201,13 @@
+ 	*/
+ 	call _user_mode_tail
+ 
++	local.get \ret
++	iLONG.const -512 /* -ERESTARTSYS */
++	iLONG.eq
++	br_if 0
++	end_loop
++
++	local.get \ret
+ 	end_function
+ .endm
+ 
+@@ -227,44 +241,54 @@
+ .globl wasm_syscall_0
+ wasm_syscall_0:
+ 	.functype wasm_syscall_0(iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG
++	loop
+ 	WASM_SYSCALL_ASM_HEAD
+ 	local.get 2
+ 	call __wasm_syscall_0
+-	WASM_SYSCALL_ASM_FOOT
++	WASM_SYSCALL_ASM_FOOT 3
+ 
+ .globl wasm_syscall_1
+ wasm_syscall_1:
+ 	.functype wasm_syscall_1(iLONG, iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG
++	loop
+ 	WASM_SYSCALL_ASM_HEAD
+ 	local.get 2
+ 	local.get 3
+ 	call __wasm_syscall_1
+-	WASM_SYSCALL_ASM_FOOT
++	WASM_SYSCALL_ASM_FOOT 4
+ 
+ .globl wasm_syscall_2
+ wasm_syscall_2:
+ 	.functype wasm_syscall_2(iLONG, iLONG, iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG
++	loop
+ 	WASM_SYSCALL_ASM_HEAD
+ 	local.get 2
+ 	local.get 3
+ 	local.get 4
+ 	call __wasm_syscall_2
+-	WASM_SYSCALL_ASM_FOOT
++	WASM_SYSCALL_ASM_FOOT 5
+ 
+ .globl wasm_syscall_3
+ wasm_syscall_3:
+ 	.functype wasm_syscall_3(iLONG, iLONG, iLONG, iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG
++	loop
+ 	WASM_SYSCALL_ASM_HEAD
+ 	local.get 2
+ 	local.get 3
+ 	local.get 4
+ 	local.get 5
+ 	call __wasm_syscall_3
+-	WASM_SYSCALL_ASM_FOOT
++	WASM_SYSCALL_ASM_FOOT 6
+ 
+ .globl wasm_syscall_4
+ wasm_syscall_4:
+ 	.functype wasm_syscall_4(iLONG, iLONG, iLONG, iLONG, iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG
++	loop
+ 	WASM_SYSCALL_ASM_HEAD
+ 	local.get 2
+ 	local.get 3
+@@ -272,11 +296,13 @@
+ 	local.get 5
+ 	local.get 6
+ 	call __wasm_syscall_4
+-	WASM_SYSCALL_ASM_FOOT
++	WASM_SYSCALL_ASM_FOOT 7
+ 
+ .globl wasm_syscall_5
+ wasm_syscall_5:
+ 	.functype wasm_syscall_5(iLONG, iLONG, iLONG, iLONG, iLONG, iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG
++	loop
+ 	WASM_SYSCALL_ASM_HEAD
+ 	local.get 2
+ 	local.get 3
+@@ -285,11 +311,13 @@
+ 	local.get 6
+ 	local.get 7
+ 	call __wasm_syscall_5
+-	WASM_SYSCALL_ASM_FOOT
++	WASM_SYSCALL_ASM_FOOT 8
+ 
+ .globl wasm_syscall_6
+ wasm_syscall_6:
+ 	.functype wasm_syscall_6(iLONG, iLONG, iLONG, iLONG, iLONG, iLONG, iLONG, iLONG, iLONG) -> (iLONG)
++	.local iLONG
++	loop
+ 	WASM_SYSCALL_ASM_HEAD
+ 	local.get 2
+ 	local.get 3
+@@ -299,4 +327,4 @@
+ 	local.get 7
+ 	local.get 8
+ 	call __wasm_syscall_6
+-	WASM_SYSCALL_ASM_FOOT
++	WASM_SYSCALL_ASM_FOOT 9
+--
+2.43.0
