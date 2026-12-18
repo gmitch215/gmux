@@ -182,7 +182,7 @@ run "out=/rig/out/initramfs.cpio
 	mkdir -p /rig/rootfs/bin /rig/probes-tmp
 	(cd /rig/probes-tmp && LINUX_WASM=/rig/linux-wasm REAL_LLVM=$W/install/llvm/bin TMPDIR=/rig/probes-tmp \
 		/rig/repo/scripts/cc-strict --target=wasm-linux-musl -march=wasm32 --sysroot=$W/install/musl-$V \
-		-fPIC -O2 -Wl,-shared -D_DEFAULT_SOURCE -DKB_ZLIB -I/rig/$(basename "$zlib") /rig/repo/src/gmux/katybug/*.c \
+		-fPIC -O2 -msimd128 -Wl,-shared -D_DEFAULT_SOURCE -DKB_ZLIB -I/rig/$(basename "$zlib") /rig/repo/src/gmux/katybug/*.c \
 		$regions $zsrc -o /rig/rootfs/bin/katybug -lc)
 	cd /rig/rootfs && pack
 	gzip -n -9 -c \$out > \$out.gz"

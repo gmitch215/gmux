@@ -48,6 +48,7 @@ inputs=
 kb=
 if [ -f "$in/katybug.wasm" ]; then
 	"$root/scripts/wasm/instrument.sh" "$in/katybug.wasm" "$out/katybug.wasm"
+	"$root/scripts/ts" "$root/scripts/wasm/pad.ts" "$out/katybug.wasm" "$out/katybug.padded.wasm" 0.6 && mv "$out/katybug.padded.wasm" "$out/katybug.wasm"
 	kb=$(printf ', "katybug": "%s"' "$(shasum -a 256 "$in/katybug.wasm" | cut -d' ' -f1)")
 fi
 # and the builds a checkpoint can unwind, which the site runs (busybox from the share build above)
