@@ -1,0 +1,354 @@
+--- a/unwind_prot.c
++++ b/unwind_prot.c
+@@ -116,6 +116,21 @@
+      char *arg1, *arg2;
+ {
+   (*function)(arg1, arg2);
++}
++
++/* close returns int, so it is wrapped to match the void cleanup type */
++void
++unwind_close (fd)
++     int fd;
++{
++  close (fd);
++}
++
++void
++unwind_unlink (name)
++     char *name;
++{
++  unlink (name);
+ }
+ 
+ /* Start the beginning of a region. */
+@@ -323,7 +338,8 @@
+ 	  if (elt->head.cleanup == (Function *) restore_variable)
+ 	    restore_variable (&elt->sv.v);
+ 	  else
+-	    (*(elt->head.cleanup)) (elt->arg.v);
++	    /* cleanups return void; wasm32 checks the call's signature */
++	    (*(VFunction *) elt->head.cleanup) (elt->arg.v);
+ 	}
+ 
+       uwpfree (elt);
+--- a/unwind_prot.h
++++ b/unwind_prot.h
+@@ -28,6 +28,8 @@
+ extern void discard_unwind_frame PARAMS((char *));
+ extern void run_unwind_frame PARAMS((char *));
+ extern void add_unwind_protect (); /* Not portable to arbitrary C99 hosts.  */
++extern void unwind_close ();
++extern void unwind_unlink ();
+ extern void remove_unwind_protect PARAMS((void));
+ extern void run_unwind_protects PARAMS((void));
+ extern void clear_unwind_protect_list PARAMS((int));
+--- a/execute_cmd.c
++++ b/execute_cmd.c
+@@ -126,7 +126,7 @@
+ static void cleanup_redirects PARAMS((REDIRECT *));
+ 
+ #if defined (JOB_CONTROL)
+-static int restore_signal_mask PARAMS((sigset_t *));
++static void restore_signal_mask PARAMS((sigset_t *));
+ #endif
+ 
+ static int builtin_status PARAMS((int));
+@@ -512,11 +512,11 @@
+ #if defined (JOB_CONTROL)
+ /* A function to restore the signal mask to its proper value when the shell
+    is interrupted or errors occur while creating a pipeline. */
+-static int
++static void
+ restore_signal_mask (set)
+      sigset_t *set;
+ {
+-  return (sigprocmask (SIG_SETMASK, set, (sigset_t *)NULL));
++  sigprocmask (SIG_SETMASK, set, (sigset_t *)NULL);
+ }
+ #endif /* JOB_CONTROL */
+ 
+@@ -2572,9 +2572,9 @@
+       add_unwind_protect (dispose_fd_bitmap, fd_bitmap);
+       add_unwind_protect (close_fd_bitmap, fd_bitmap);
+       if (prev >= 0)
+-	add_unwind_protect (close, prev);
++	add_unwind_protect (unwind_close, prev);
+       dummyfd = fildes[1];
+-      add_unwind_protect (close, dummyfd);
++      add_unwind_protect (unwind_close, dummyfd);
+ 
+ #if defined (JOB_CONTROL)
+       add_unwind_protect (restore_signal_mask, &oset);
+@@ -2634,7 +2634,7 @@
+ 	cmd->flags |= CMD_LASTPIPE;
+     }	  
+   if (prev >= 0)
+-    add_unwind_protect (close, prev);
++    add_unwind_protect (unwind_close, prev);
+ 
+   exec_result = execute_command_internal (cmd, asynchronous, prev, pipe_out, fds_to_close);
+ 
+@@ -4775,7 +4775,7 @@
+ 		 a special builtin, they persist after the builtin
+ 		 completes. */
+ 	      if (posixly_correct && builtin_is_special && temporary_env)
+-		merge_temporary_env ();
++		merge_temporary_env ((char *)NULL);
+ 	    }
+ 	  else		/* function */
+ 	    {
+@@ -5272,7 +5272,7 @@
+       restore_funcarray_state (fa);
+       /* Restore BASH_ARGC and BASH_ARGV */
+       if (debugging_mode)
+-	pop_args ();
++	pop_args ((char *)NULL);
+     }
+ #endif
+ 
+--- a/subst.c
++++ b/subst.c
+@@ -7184,7 +7184,7 @@
+ 
+       begin_unwind_frame ("read-comsub");
+       dummyfd = fildes[0];
+-      add_unwind_protect (close, dummyfd);
++      add_unwind_protect (unwind_close, dummyfd);
+ 
+       /* Block SIGINT while we're reading from the pipe. If the child
+ 	 process gets a SIGINT, it will either handle it or die, and the
+--- a/variables.c
++++ b/variables.c
+@@ -4718,7 +4718,8 @@
+    accident of creating global variables from assignment statements preceding
+    special builtins, but we check in case this acquires another caller later. */
+ void
+-merge_temporary_env ()
++merge_temporary_env (ignore)
++     char *ignore;
+ {
+   if (temporary_env)
+     dispose_temporary_env (posixly_correct ? push_posix_temp_var : push_temp_var);
+@@ -5282,7 +5283,7 @@
+   /* Posix interp 1009, temporary assignments preceding function calls modify
+      the current environment *before* the command is executed. */
+   if (posix_func_behavior && (flags & VC_FUNCENV) && tempvars == temporary_env)
+-    merge_temporary_env ();
++    merge_temporary_env ((char *)NULL);
+   else if (tempvars)
+     {
+       vc->table = tempvars;
+@@ -5641,7 +5642,8 @@
+ /* Only called when subshell == 0, so we don't need to check, and can
+    unconditionally pop the dollar vars off the stack. */
+ void
+-pop_context ()
++pop_context (ignore)
++     char *ignore;
+ {
+   pop_dollar_vars ();
+   variable_context--;
+@@ -5760,7 +5762,8 @@
+    array and use that value as the count of elements to remove from
+    BASH_ARGV. */
+ void
+-pop_args ()
++pop_args (ignore)
++     char *ignore;
+ {
+ #if defined (ARRAY_VARS) && defined (DEBUGGER)
+   SHELL_VAR *bash_argv_v, *bash_argc_v;
+--- a/variables.h
++++ b/variables.h
+@@ -350,7 +350,7 @@
+ extern void clear_dollar_vars PARAMS((void));
+ 
+ extern void push_context PARAMS((char *, int, HASH_TABLE *));
+-extern void pop_context PARAMS((void));
++extern void pop_context PARAMS((char *));
+ extern void push_dollar_vars PARAMS((void));
+ extern void pop_dollar_vars PARAMS((void));
+ extern void dispose_saved_dollar_vars PARAMS((void));
+@@ -358,7 +358,7 @@
+ extern void init_bash_argv PARAMS((void));
+ extern void save_bash_argv PARAMS((void));
+ extern void push_args PARAMS((WORD_LIST *));
+-extern void pop_args PARAMS((void));
++extern void pop_args PARAMS((char *));
+ 
+ extern void adjust_shell_level PARAMS((int));
+ extern void non_unsettable PARAMS((char *));
+@@ -366,7 +366,7 @@
+ extern void dispose_used_env_vars PARAMS((void));
+ extern void dispose_function_env PARAMS((void));
+ extern void dispose_builtin_env PARAMS((void));
+-extern void merge_temporary_env PARAMS((void));
++extern void merge_temporary_env PARAMS((char *));
+ extern void flush_temporary_env PARAMS((void));
+ extern void merge_builtin_env PARAMS((void));
+ extern void kill_all_local_variables PARAMS((void));
+--- a/shell.c
++++ b/shell.c
+@@ -1532,7 +1532,7 @@
+ unbind_args ()
+ {
+   remember_args ((WORD_LIST *)NULL, 1);
+-  pop_args ();				/* Reset BASH_ARGV and BASH_ARGC */
++  pop_args ((char *)NULL);		/* Reset BASH_ARGV and BASH_ARGC */
+ }
+ 
+ static void
+--- a/print_cmd.c
++++ b/print_cmd.c
+@@ -67,7 +67,7 @@
+ static void xprintf ();
+ #endif
+ 
+-static void reset_locals PARAMS((void));
++static void reset_locals PARAMS((char *));
+ static void newline PARAMS((char *));
+ static void indent PARAMS((int));
+ static void semicolon PARAMS((void));
+@@ -1319,7 +1319,8 @@
+ }
+ 
+ static void
+-reset_locals ()
++reset_locals (ignore)
++     char *ignore;
+ {
+   inside_function_def = 0;
+   indentation = 0;
+--- a/builtins/source.def
++++ b/builtins/source.def
+@@ -80,7 +80,7 @@
+ extern int errno;
+ #endif /* !errno */
+ 
+-static void maybe_pop_dollar_vars PARAMS((void));
++static void maybe_pop_dollar_vars PARAMS((char *));
+ 
+ /* If non-zero, `.' uses $PATH to look up the script to be sourced. */
+ int source_uses_path = 1;
+@@ -96,14 +96,15 @@
+    not executing a shell function, we leave the new values alone and free
+    the saved values. */
+ static void
+-maybe_pop_dollar_vars ()
++maybe_pop_dollar_vars (ignore)
++     char *ignore;
+ {
+   if (variable_context == 0 && (dollar_vars_changed () & ARGS_SETBLTIN))
+     dispose_saved_dollar_vars ();
+   else
+     pop_dollar_vars ();
+   if (debugging_mode)
+-    pop_args ();	/* restore BASH_ARGC and BASH_ARGV */
++    pop_args ((char *)NULL);	/* restore BASH_ARGC and BASH_ARGV */
+   set_dollar_vars_unchanged ();
+   invalidate_cached_quoted_dollar_at ();	/* just invalidate to be safe */
+ }
+--- a/builtins/evalstring.c
++++ b/builtins/evalstring.c
+@@ -70,11 +70,27 @@
+ 
+ #if defined (HISTORY)
+ static void
+-set_history_remembering ()
++set_history_remembering (ignore)
++     char *ignore;
+ {
+   remember_on_history = enable_history_list;
+ }
+ #endif
++
++/* cleanups take one argument; wasm32 checks the call's signature */
++static void
++unwind_pop_stream (ignore)
++     char *ignore;
++{
++  pop_stream ();
++}
++
++static void
++unwind_parser_restore_alias (ignore)
++     char *ignore;
++{
++  parser_restore_alias ();
++}
+ 
+ static void
+ restore_lastcom (x)
+@@ -259,9 +275,9 @@
+       add_unwind_protect (restore_lastcom, lastcom);
+     }
+ 
+-  add_unwind_protect (pop_stream, (char *)NULL);
++  add_unwind_protect (unwind_pop_stream, (char *)NULL);
+   if (parser_expanding_alias ())
+-    add_unwind_protect (parser_restore_alias, (char *)NULL);
++    add_unwind_protect (unwind_parser_restore_alias, (char *)NULL);
+ 
+   if (orig_string && ((flags & SEVAL_NOFREE) == 0))
+     add_unwind_protect (xfree, orig_string);
+--- a/builtins/fc.def
++++ b/builtins/fc.def
+@@ -165,7 +165,8 @@
+ #endif
+ 
+ static void
+-set_verbose_flag ()
++set_verbose_flag (ignore)
++     char *ignore;
+ {
+   echo_input_at_read = verbose_flag;
+ }
+@@ -515,7 +516,7 @@
+      will be echoed as they are read by the parser. */
+   begin_unwind_frame ("fc builtin");
+   add_unwind_protect (xfree, fn);
+-  add_unwind_protect (unlink, fn);
++  add_unwind_protect (unwind_unlink, fn);
+   add_unwind_protect (set_verbose_flag, (char *)NULL);
+   unwind_protect_int (suppress_debug_trap_verbose);
+   echo_input_at_read = 1;
+--- a/builtins/read.def
++++ b/builtins/read.def
+@@ -135,7 +135,7 @@
+ static void ttyrestore PARAMS((struct ttsave *));
+ 
+ static sighandler sigalrm PARAMS((int));
+-static void reset_timeout PARAMS((void));
++static void reset_timeout PARAMS((char *));
+ 
+ /* Try this to see what the rest of the shell can do with the information. */
+ sh_timer *read_timeout;
+@@ -162,7 +162,8 @@
+ }
+ 
+ static void
+-reset_timeout ()
++reset_timeout (ignore)
++     char *ignore;
+ {
+   /* Cancel alarm before restoring signal handler. */
+   if (read_timeout)
+@@ -488,7 +489,7 @@
+       code = setjmp_nosigs (read_timeout->jmpenv);
+       if (code)
+ 	{
+-	  reset_timeout ();
++	  reset_timeout ((char *)NULL);
+ 	  sigprocmask (SIG_SETMASK, &prevset, (sigset_t *)0);
+ 
+ 	  /* Tricky.  The top of the unwind-protect stack is the free of
+@@ -833,7 +834,7 @@
+     }
+ 
+   if (tmsec > 0 || tmusec > 0)
+-    reset_timeout ();
++    reset_timeout ((char *)NULL);
+ 
+   if (nchars > 0 || delim != '\n')
+     {
