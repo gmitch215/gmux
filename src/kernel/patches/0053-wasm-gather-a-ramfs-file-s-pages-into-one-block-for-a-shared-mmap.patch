@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 10:00:00 +0000
+Subject: [PATCH] wasm: gather a ramfs file's pages into one block for a shared mmap
+
+A shared mapping on nommu needs every page of its range in one physically
+contiguous run. Pages that a write allocates one at a time are not adjacent,
+so a file written page by page, grown by fallocate after a write, or
+truncated and regrown could not be mapped (mmap failed with ENODEV).
+systemd-journald hit this on its journal files.
+
+When the pages of a shared mapping's range are missing or not adjacent,
+get_unmapped_area now allocates one block for the range, copies the pages
+that exist into it, makes zero pages for holes, and swaps them into the page
+cache. The file keeps its contents and the copy happens once per range.
+
+A range that a live shared or overlaid mapping already covers is left alone:
+that mapping points at the old pages and cannot follow them, so the mmap
+still fails with ENODEV there instead of splitting the file's memory in two.
+---
+diff --git a/fs/ramfs/file-nommu.c b/fs/ramfs/file-nommu.c
+--- a/fs/ramfs/file-nommu.c
++++ b/fs/ramfs/file-nommu.c
+@@ -20,6 +20,7 @@
+ #include <linux/memfd.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
++#include <linux/swap.h>
+
+ #include <linux/uaccess.h>
+ #include "internal.h"
+@@ -234,35 +235,14 @@ static long ramfs_nommu_fallocate(struct file *file, int mode, loff_t offset, lo
+
+ /*****************************************************************************/
+ /*
+- * try to determine where a shared mapping can be made
+- * - we require that:
+- *   - the pages to be mapped must exist
+- *   - the pages be physically contiguous in sequence
++ * the address of lpages existing pages from pgoff that are physically
++ * contiguous in sequence, or -ENOSYS
+  */
+-static unsigned long ramfs_nommu_get_unmapped_area(struct file *file,
+-					    unsigned long addr, unsigned long len,
+-					    unsigned long pgoff, unsigned long flags)
++static unsigned long ramfs_nommu_find_run(struct inode *inode, pgoff_t pgoff,
++					  unsigned long lpages)
+ {
+-	unsigned long maxpages, lpages, nr_folios, loop, ret, nr_pages, pfn;
+-	struct inode *inode = file_inode(file);
++	unsigned long nr_folios, loop, ret = -ENOSYS, nr_pages, pfn;
+ 	struct folio_batch fbatch;
+-	loff_t isize;
+-
+-	/* the mapping mustn't extend beyond the EOF */
+-	lpages = (len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+-	isize = i_size_read(inode);
+-
+-	/* pages come with the first shared mapping; a failed expansion leaves none, so ENOSYS below */
+-	if (mapping_empty(inode->i_mapping) && isize)
+-		ramfs_nommu_expand_for_mapping(inode, isize);
+-
+-	ret = -ENOSYS;
+-	maxpages = (isize + PAGE_SIZE - 1) >> PAGE_SHIFT;
+-	if (pgoff >= maxpages)
+-		goto out;
+-
+-	if (maxpages - pgoff < lpages)
+-		goto out;
+
+ 	/* gang-find the pages */
+ 	folio_batch_init(&fbatch);
+@@ -298,10 +278,140 @@ repeat:
+
+ out_free:
+ 	folio_batch_release(&fbatch);
++	return ret;
++}
++
++/*****************************************************************************/
++/*
++ * move the pages of a range into one contiguous block, keeping what the file
++ * holds there; the file's holes in the range become zero pages
++ * - a mapping that is live over the range points at the old pages and cannot
++ *   follow them, so such a range is left alone
++ */
++static int ramfs_nommu_gather(struct inode *inode, pgoff_t pgoff, unsigned long lpages)
++{
++	struct address_space *mapping = inode->i_mapping;
++	gfp_t gfp = mapping_gfp_mask(mapping);
++	struct vm_area_struct *vma;
++	unsigned long xpages, loop;
++	struct page *pages;
++	unsigned int order;
++	int ret = 0;
++
++	if (lpages > (1UL << MAX_PAGE_ORDER))
++		return -ENOSYS;
++	order = get_order(lpages << PAGE_SHIFT);
++
++	inode_lock(inode);
++
++	i_mmap_lock_read(mapping);
++	mapping_rmap_tree_foreach(vma, mapping, pgoff, pgoff + lpages - 1) {
++		if (vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_MAYOVERLAY)) {
++			ret = -ENOSYS;
++			break;
++		}
++	}
++	i_mmap_unlock_read(mapping);
++	if (ret)
++		goto out;
++
++	pages = alloc_pages(gfp, order);
++	if (!pages) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	/* split the high-order page into single pages and drop the extra ones */
++	xpages = 1UL << order;
++	split_page(pages, order);
++	for (loop = lpages; loop < xpages; loop++)
++		__free_page(pages + loop);
++	memset(page_address(pages), 0, lpages << PAGE_SHIFT);
++
++	for (loop = 0; loop < lpages; loop++) {
++		struct page *page = pages + loop;
++		struct folio *new = page_folio(page);
++		struct folio *old;
++		int err;
++
++retry:
++		old = filemap_lock_folio(mapping, pgoff + loop);
++		if (IS_ERR(old)) {
++			err = add_to_page_cache_lru(page, mapping, pgoff + loop, gfp);
++			if (err == -EEXIST)
++				goto retry; /* a read made the hole's page meanwhile */
++			if (err < 0) {
++				ret = err;
++				break;
++			}
++
++			SetPageDirty(page);
++			SetPageUptodate(page);
++			unlock_page(page);
++			put_page(page);
++			continue;
++		}
++
++		memcpy(page_address(page), folio_address(old), PAGE_SIZE);
++		SetPageDirty(page);
++		SetPageUptodate(page);
++		folio_cancel_dirty(old);
++		__folio_set_locked(new);
++		replace_page_cache_folio(old, new);
++		folio_add_lru(new);
++		folio_unlock(new);
++		folio_unlock(old);
++		folio_put(old);
++		put_page(page);
++	}
++
++	/* pages already moved stay valid whatever stopped the rest */
++	for (; loop < lpages; loop++)
++		__free_page(pages + loop);
+ out:
++	inode_unlock(inode);
+ 	return ret;
+ }
+
++/*****************************************************************************/
++/*
++ * try to determine where a shared mapping can be made
++ * - we require that:
++ *   - the pages to be mapped must exist
++ *   - the pages be physically contiguous in sequence
++ * - pages that exist but are not adjacent, or are missing, are gathered into
++ *   one block for a shared mapping
++ */
++static unsigned long ramfs_nommu_get_unmapped_area(struct file *file,
++					    unsigned long addr, unsigned long len,
++					    unsigned long pgoff, unsigned long flags)
++{
++	unsigned long maxpages, lpages, ret;
++	struct inode *inode = file_inode(file);
++	loff_t isize;
++
++	/* the mapping mustn't extend beyond the EOF */
++	lpages = (len + PAGE_SIZE - 1) >> PAGE_SHIFT;
++	isize = i_size_read(inode);
++
++	/* pages come with the first shared mapping; a failed expansion leaves none, so the gather below */
++	if (mapping_empty(inode->i_mapping) && isize)
++		ramfs_nommu_expand_for_mapping(inode, isize);
++
++	maxpages = (isize + PAGE_SIZE - 1) >> PAGE_SHIFT;
++	if (pgoff >= maxpages || maxpages - pgoff < lpages)
++		return -ENOSYS;
++
++	ret = ramfs_nommu_find_run(inode, pgoff, lpages);
++	if (ret != -ENOSYS || !(flags & MAP_SHARED))
++		return ret;
++
++	ret = ramfs_nommu_gather(inode, pgoff, lpages);
++	if (ret)
++		return ret;
++	return ramfs_nommu_find_run(inode, pgoff, lpages);
++}
++
+ /*****************************************************************************/
+ /*
+  * set up a mapping for shared memory segments
+--
+2.43.0
+
