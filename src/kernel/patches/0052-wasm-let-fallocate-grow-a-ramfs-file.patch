@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 07:45:00 +0000
+Subject: [PATCH] wasm: let fallocate grow a ramfs file
+
+ramfs_file_operations had no .fallocate, so fallocate and posix_fallocate
+(musl passes the syscall through, with no fallback) failed with EOPNOTSUPP on
+every file in the root, in /tmp and in /dev/shm. systemd-journald maps its
+seqnum file after posix_fallocate and exited on it.
+
+Mode 0 grows the size through ramfs_nommu_resize, which with the previous
+truncate patch allocates nothing: the first shared mapping of a file that has
+no pages brings the contiguous block, so fallocate from zero then
+mmap(MAP_SHARED) works. FALLOC_FL_KEEP_SIZE reserves nothing and keeps the
+size. Any other mode is EOPNOTSUPP, as on tmpfs without hole punching. The
+seals of a memfd hold as shmem holds them: EPERM under F_SEAL_WRITE or
+F_SEAL_FUTURE_WRITE, and under F_SEAL_GROW when the range ends past the
+size, with or without KEEP_SIZE.
+---
+diff --git a/fs/ramfs/file-nommu.c b/fs/ramfs/file-nommu.c
+--- a/fs/ramfs/file-nommu.c
++++ b/fs/ramfs/file-nommu.c
+@@ -7,6 +7,7 @@
+
+ #include <linux/module.h>
+ #include <linux/fs.h>
++#include <linux/falloc.h>
+ #include <linux/mm.h>
+ #include <linux/pagemap.h>
+ #include <linux/highmem.h>
+@@ -30,6 +31,7 @@ static unsigned long ramfs_nommu_get_unmapped_area(struct file *file,
+ 						   unsigned long pgoff,
+ 						   unsigned long flags);
+ static int ramfs_nommu_mmap_prepare(struct vm_area_desc *desc);
++static long ramfs_nommu_fallocate(struct file *file, int mode, loff_t offset, loff_t len);
+
+ static unsigned ramfs_mmap_capabilities(struct file *file)
+ {
+@@ -47,6 +49,7 @@ const struct file_operations ramfs_file_operations = {
+ 	.splice_read		= filemap_splice_read,
+ 	.splice_write		= iter_file_splice_write,
+ 	.llseek			= generic_file_llseek,
++	.fallocate		= ramfs_nommu_fallocate,
+ };
+
+ const struct inode_operations ramfs_file_inode_operations = {
+@@ -198,6 +201,37 @@ static int ramfs_nommu_setattr(struct mnt_idmap *idmap,
+ 	return ret;
+ }
+
++/*****************************************************************************/
++/*
++ * reserve a range: ramfs takes its pages on write, so this only grows the size
++ * (the pages of a file with none come with its first shared mapping) unless
++ * the call keeps the size
++ */
++static long ramfs_nommu_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
++{
++	struct inode *inode = file_inode(file);
++	unsigned int seals;
++	loff_t end = offset + len;
++	int ret = 0;
++
++	if (mode & ~FALLOC_FL_KEEP_SIZE)
++		return -EOPNOTSUPP;
++
++	inode_lock(inode);
++	seals = RAMFS_I(inode)->seals;
++	if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) {
++		ret = -EPERM;
++	} else if (end > inode->i_size && (seals & F_SEAL_GROW)) {
++		ret = -EPERM;
++	} else if (end > inode->i_size && !(mode & FALLOC_FL_KEEP_SIZE)) {
++		ret = ramfs_nommu_resize(inode, end, inode->i_size);
++		if (!ret)
++			inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
++	}
++	inode_unlock(inode);
++	return ret;
++}
++
+ /*****************************************************************************/
+ /*
+  * try to determine where a shared mapping can be made
+--
+2.43.0
+
