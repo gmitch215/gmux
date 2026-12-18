@@ -1,0 +1,10 @@
+[Unit]
+Description=Unit with an install section
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/echo enabled-ran
+
+[Install]
+WantedBy=multi-user.target

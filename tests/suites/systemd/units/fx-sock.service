@@ -1,0 +1,6 @@
+[Unit]
+Description=Socket-activated service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /fx/sock.sh

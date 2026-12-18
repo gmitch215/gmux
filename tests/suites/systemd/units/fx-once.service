@@ -1,0 +1,7 @@
+[Unit]
+Description=Oneshot test service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/echo once-done

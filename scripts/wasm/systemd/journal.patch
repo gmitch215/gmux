@@ -1,0 +1,17 @@
+diff --git a/src/libsystemd/sd-journal/journal-file.c b/src/libsystemd/sd-journal/journal-file.c
+index bbfe363..98074a7 100644
+--- a/src/libsystemd/sd-journal/journal-file.c
++++ b/src/libsystemd/sd-journal/journal-file.c
+@@ -4232,6 +4232,12 @@ int journal_file_open(
+                  * solely on mtime/atime/ctime of the file. */
+                 (void) fd_setcrtime(f->fd, 0);
+ 
++                /* reserve the file's size before the header goes in, so its pages are one block */
++                if (metrics) {
++                        journal_default_metrics(metrics, f->fd, compact_mode_requested());
++                        (void) fallocate(f->fd, FALLOC_FL_KEEP_SIZE, 0, metrics->max_size);
++                }
++
+                 r = journal_file_init_header(f, file_flags, template);
+                 if (r < 0)
+                         goto fail;

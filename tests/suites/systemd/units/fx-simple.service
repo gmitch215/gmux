@@ -1,0 +1,6 @@
+[Unit]
+Description=Simple test service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /fx/simple.sh

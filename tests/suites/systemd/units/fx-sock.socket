@@ -1,0 +1,5 @@
+[Unit]
+Description=Socket for the activated service
+
+[Socket]
+ListenStream=127.0.0.1:7777

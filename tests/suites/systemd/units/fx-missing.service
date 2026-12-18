@@ -1,0 +1,6 @@
+[Unit]
+Description=Service whose binary does not exist
+
+[Service]
+Type=simple
+ExecStart=/nonexistent/fx-binary

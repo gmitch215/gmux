@@ -1,0 +1,8 @@
+[Unit]
+Description=The transcript
+After=multi-user.target systemd-journald.service
+Wants=systemd-journald.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /fx/transcript.sh

@@ -1,0 +1,16 @@
+[Unit]
+Description=Journal Service
+DefaultDependencies=no
+Requires=systemd-journald.socket
+After=systemd-journald.socket systemd-journald-dev-log.socket
+Before=sysinit.target
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/systemd/systemd-journald
+Sockets=systemd-journald.socket systemd-journald-dev-log.socket
+RuntimeDirectory=systemd/journal
+RuntimeDirectoryPreserve=yes
+Restart=always
+RestartSec=0
+StandardOutput=null

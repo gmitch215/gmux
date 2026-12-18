@@ -1,0 +1,6 @@
+[Unit]
+Description=Fixture default target
+Requires=multi-user.target
+After=multi-user.target
+AllowIsolate=yes
+Wants=systemd-journald.socket systemd-journald-dev-log.socket fx-sock.socket fx-transcript.service
