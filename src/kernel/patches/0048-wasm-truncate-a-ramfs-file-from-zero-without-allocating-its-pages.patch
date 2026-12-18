@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 06:06:46 +0000
+Subject: [PATCH] wasm: truncate a ramfs file from zero without allocating its pages
+
+A truncate from size 0 allocated one contiguous block for the whole new
+size, so truncate -s 3M charged 3 MiB and no later write could leave a
+hole in it: dd conv=sparse,notrunc wrote every block (coreutils dd/sparse).
+
+The truncate now only sets the size. The block comes with the first
+shared mapping of a file that has no pages. The mapping then finds the
+pages contiguous as before, so ftruncate then mmap still works.
+ftruncate, a write that leaves a hole, then mmap does not: the pages a
+write allocated are not adjacent to the block allocated later, so the
+mapping fails with ENOSYS and the caller copies. A failed expansion is
+ignored for the same reason: no pages reads as ENOSYS below.
+---
+diff --git a/fs/ramfs/file-nommu.c b/fs/ramfs/file-nommu.c
+--- a/fs/ramfs/file-nommu.c
++++ b/fs/ramfs/file-nommu.c
+@@ -56,9 +56,8 @@
+
+ /*****************************************************************************/
+ /*
+- * add a contiguous set of pages into a ramfs inode when it's truncated from
+- * size 0 on the assumption that it's going to be used for an mmap of shared
+- * memory
++ * add a contiguous set of pages into a ramfs inode that has none, for the
++ * shared mmap about to map it
+  */
+ int ramfs_nommu_expand_for_mapping(struct inode *inode, size_t newsize)
+ {
+@@ -137,15 +136,10 @@
+ {
+ 	int ret;
+
+-	/* assume a truncate from zero size is going to be for the purposes of
+-	 * shared mmap */
+-	if (size == 0) {
+-		if (unlikely(newsize >> 32))
+-			return -EFBIG;
++	ret = inode_newsize_ok(inode, newsize);
++	if (ret)
++		return ret;
+
+-		return ramfs_nommu_expand_for_mapping(inode, newsize);
+-	}
+-
+ 	/* check that a decrease in size doesn't cut off any shared mappings */
+ 	if (newsize < size) {
+ 		ret = nommu_shrink_inode_mappings(inode, size, newsize);
+@@ -224,6 +218,10 @@
+ 	lpages = (len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+ 	isize = i_size_read(inode);
+
++	/* pages come with the first shared mapping; a failed expansion leaves none, so ENOSYS below */
++	if (mapping_empty(inode->i_mapping) && isize)
++		ramfs_nommu_expand_for_mapping(inode, isize);
++
+ 	ret = -ENOSYS;
+ 	maxpages = (isize + PAGE_SIZE - 1) >> PAGE_SHIFT;
+ 	if (pgoff >= maxpages)

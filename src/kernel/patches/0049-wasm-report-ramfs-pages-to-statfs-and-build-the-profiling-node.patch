@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 06:06:46 +0000
+Subject: [PATCH] wasm: report ramfs pages to statfs and build the profiling node
+
+simple_statfs leaves f_blocks at 0 on ramfs, so df found no file system
+with space and printed "no file systems processed"; the rootfs and
+/dev/shm were invisible to df and to ls -i on a mount point. ramfs
+reports the machine's pages, free ones as available.
+
+CONFIG_PROFILING creates /sys/kernel/profiling, which tail's test reads.
+---
+diff --git a/fs/ramfs/inode.c b/fs/ramfs/inode.c
+--- a/fs/ramfs/inode.c
++++ b/fs/ramfs/inode.c
+@@ -39,6 +39,8 @@
+ #include <linux/fs_context.h>
+ #include <linux/fs_parser.h>
+ #include <linux/seq_file.h>
++#include <linux/statfs.h>
++#include <linux/vmstat.h>
+ #include "internal.h"
+
+ struct ramfs_mount_opts {
+@@ -252,10 +254,20 @@
+ 	return simple_write_begin(iocb, mapping, pos, len, foliop, fsdata);
+ }
+
++/* ramfs is the memory it holds: its size and free space are the machine's pages */
++static int ramfs_statfs(struct dentry *dentry, struct kstatfs *buf)
++{
++	simple_statfs(dentry, buf);
++	buf->f_blocks = totalram_pages();
++	buf->f_bfree = global_zone_page_state(NR_FREE_PAGES);
++	buf->f_bavail = buf->f_bfree;
++	return 0;
++}
++
+ static const struct super_operations ramfs_ops = {
+ 	.alloc_inode	= ramfs_alloc_inode,
+ 	.free_inode	= ramfs_free_inode,
+-	.statfs		= simple_statfs,
++	.statfs		= ramfs_statfs,
+ 	.drop_inode	= inode_just_drop,
+ 	.show_options	= ramfs_show_options,
+ };
+diff --git a/arch/wasm/configs/wasm32_nommu_defconfig b/arch/wasm/configs/wasm32_nommu_defconfig
+--- a/arch/wasm/configs/wasm32_nommu_defconfig
++++ b/arch/wasm/configs/wasm32_nommu_defconfig
+@@ -11,6 +11,7 @@
+ # CONFIG_COMPAT_32BIT_TIME is not set
+ CONFIG_BINFMT_WASM=y
+ CONFIG_BINFMT_MISC=y
++CONFIG_PROFILING=y
+ # CONFIG_COREDUMP is not set
+ # CONFIG_COMPAT_BRK is not set
+ # CONFIG_VM_EVENT_COUNTERS is not set
