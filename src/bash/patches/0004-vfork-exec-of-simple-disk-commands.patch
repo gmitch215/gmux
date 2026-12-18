@@ -1,0 +1,170 @@
+--- a/execute_cmd.c
++++ b/execute_cmd.c
+@@ -5592,7 +5592,59 @@
+ #ifndef NOTFOUND_HOOK
+ #  define NOTFOUND_HOOK "command_not_found_handle"
+ #endif
++
++/* What a vfork child execs: a command found on disk, in a shell without job
++   control that has no redirection to make in the child, and whose file is a
++   wasm executable, so the exec cannot fall back to running a script. */
++struct spawn_data
++{
++  char *command;
++  char **args;
++  char **env;
++  int pipe_in, pipe_out;
++  struct fd_bitmap *fds_to_close;
++};
++
++static int
++spawn_ok (command, redirects, async)
++     char *command;
++     REDIRECT *redirects;
++     int async;
++{
++  unsigned char magic[4];
++  int fd, n;
++
++  if (command == 0 || redirects || async || interactive_shell || job_control)
++    return 0;
++  fd = open (command, O_RDONLY);
++  if (fd < 0)
++    return 0;
++  n = read (fd, magic, 4);
++  close (fd);
++  return (n == 4 && magic[0] == 0 && magic[1] == 'a' && magic[2] == 's' && magic[3] == 'm');
++}
++
++/* Runs in a vfork child, in the shell's own memory: file descriptors and
++   execve only, no shell state. */
++static void
++spawn_child (arg)
++     void *arg;
++{
++  struct spawn_data *s;
++  int i;
+ 
++  s = (struct spawn_data *)arg;
++  if (s->fds_to_close)
++    for (i = 0; i < s->fds_to_close->size; i++)
++      if (s->fds_to_close->bitmap[i])
++	close (i);
++  do_piping (s->pipe_in, s->pipe_out);
++  execve (s->command, s->args, s->env);
++  i = errno;
++  file_error (s->command);
++  _exit (i == ENOENT ? EX_NOTFOUND : EX_NOEXEC);
++}
++
+ static int
+ execute_disk_command (words, redirects, command_line, pipe_in, pipe_out,
+ 		      async, fds_to_close, cmdflags)
+@@ -5660,6 +5712,22 @@
+   else
+     {
+       fork_flags = async ? FORK_ASYNC : 0;
++      if (spawn_ok (command, redirects, async))
++	{
++	  struct spawn_data sd;
++
++	  sd.command = command;
++	  sd.args = strvec_from_word_list (words, 0, 0, (int *)NULL);
++	  sd.env = export_env;
++	  sd.pipe_in = pipe_in;
++	  sd.pipe_out = pipe_out;
++	  sd.fds_to_close = fds_to_close;
++	  pid = make_spawn (p = savestring (command_line), spawn_child, &sd);
++	  free (sd.args);
++	  if (pid > 0)
++	    goto parent_return;
++	  free (p);
++	}
+       pid = make_child (p = savestring (command_line), fork_flags);
+     }
+ 
+--- a/jobs.c
++++ b/jobs.c
+@@ -2352,7 +2352,72 @@
+ 
+   return (pid);
+ }
++
++/* make_child for a non-interactive shell without job control that runs a
++   synchronous command which only needs execve.  The child is a vfork child:
++   it runs BODY (ARG) in this process's memory until it execs, so BODY must
++   not return and must change no shell state.  Returns the child's pid, or
++   -1 if it could not be made, with nothing left behind. */
++pid_t
++make_spawn (command, body, arg)
++     char *command;
++     void (*body) PARAMS((void *));
++     void *arg;
++{
++  sigset_t set, oset;
++  pid_t pid;
++
++  sigemptyset (&set);
++  sigaddset (&set, SIGCHLD);
++  sigaddset (&set, SIGINT);
++  sigaddset (&set, SIGTERM);
+ 
++  sigemptyset (&oset);
++  sigprocmask (SIG_BLOCK, &set, &oset);
++
++  making_children ();
++
++#if defined (BUFFERED_INPUT)
++  if (default_buffered_input != -1 && default_buffered_input > 0)
++    sync_buffered_stream (default_buffered_input);
++#endif
++
++  pid = vfork ();
++  if (pid == 0)
++    {
++      restore_sigmask ();
++      (*body) (arg);
++      _exit (EX_NOEXEC);
++    }
++
++  if (pid < 0)
++    {
++      sigprocmask (SIG_SETMASK, &oset, (sigset_t *)NULL);
++      return (-1);
++    }
++
++  if (pipeline_pgrp == 0)
++    pipeline_pgrp = shell_pgrp;
++
++  add_process (command, pid);
++
++#if defined (RECYCLES_PIDS)
++  if (last_asynchronous_pid == pid)
++    last_asynchronous_pid = 1;
++#endif
++
++  delete_old_job (pid);
++  bgp_delete (pid);
++
++  last_made_pid = pid;
++
++  js.c_totforked++;
++  js.c_living++;
++
++  sigprocmask (SIG_SETMASK, &oset, (sigset_t *)NULL);
++  return (pid);
++}
++
+ /* These two functions are called only in child processes. */
+ void
+ ignore_tty_job_signals ()
+--- a/jobs.h
++++ b/jobs.h
+@@ -271,6 +271,7 @@
+ extern void list_running_jobs PARAMS((int));
+ 
+ extern pid_t make_child PARAMS((char *, int));
++extern pid_t make_spawn PARAMS((char *, void (*) PARAMS((void *)), void *));
+ 
+ extern int get_tty_state PARAMS((void));
+ extern int set_tty_state PARAMS((void));
