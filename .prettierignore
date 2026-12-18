@@ -11,3 +11,4 @@ dist/
 LICENSES/
 src/kernel/
 src/llvm/
+src/rootfs/etc/hosts

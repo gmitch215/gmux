@@ -217,18 +217,45 @@ describe.skipIf(!hasTools || !wasm3)(
 );
 
 describe('a module memory limits', () => {
+	// hand-encoded: wasm-tools is not installed in CI
+	const wasm = (...sections: number[][]) =>
+		new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...sections.flat()]);
+	const section = (id: number, body: number[]) => [id, body.length, ...body];
+	const name = (s: string) => [s.length, ...new TextEncoder().encode(s)];
 	it('reads a defined memory and an imported one', () => {
-		const defined = assemble('(module (memory 2 5))');
-		const noMax = assemble('(module (memory 3))');
-		const imported = assemble('(module (import "env" "memory" (memory 7 9)))');
-		const afterOther = assemble(
-			'(module (import "env" "f" (func)) (import "env" "t" (table 1 funcref)) (import "env" "g" (global i32)) (import "env" "memory" (memory 4)))'
+		const defined = wasm(section(5, [1, 1, 2, 5]));
+		const noMax = wasm(section(5, [1, 0, 3]));
+		const imported = wasm(section(2, [1, ...name('env'), ...name('memory'), 2, 1, 7, 9]));
+		const afterOther = wasm(
+			section(2, [
+				4,
+				...name('env'),
+				...name('f'),
+				0,
+				0,
+				...name('env'),
+				...name('t'),
+				1,
+				0x70,
+				0,
+				1,
+				...name('env'),
+				...name('g'),
+				3,
+				0x7f,
+				0,
+				...name('env'),
+				...name('memory'),
+				2,
+				0,
+				4
+			])
 		);
 		expect(memoryLimits(defined)).toEqual({ initial: 2, maximum: 5 });
 		expect(memoryLimits(noMax)).toEqual({ initial: 3 });
 		expect(memoryLimits(imported)).toEqual({ initial: 7, maximum: 9 });
 		expect(memoryLimits(afterOther)).toEqual({ initial: 4 });
-		expect(() => memoryLimits(assemble('(module)'))).toThrow(/no memory/);
+		expect(() => memoryLimits(wasm())).toThrow(/no memory/);
 	});
 });
 

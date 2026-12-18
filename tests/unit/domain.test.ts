@@ -173,6 +173,8 @@ describe('crossings', () => {
 		const LENGTHS = [0, 1, 4095, 4096, 65537];
 		const pattern = (seed: number, n: number) =>
 			Uint8Array.from({ length: n }, (_, i) => (i * 7 + seed) & 0xff);
+		const kernelBytes = pattern(3, size);
+		const userBytes = pattern(11, size);
 
 		/**
 		 * runs every copy of a copier and of the views on equal memories and returns the cases where the
@@ -191,8 +193,8 @@ describe('crossings', () => {
 						const make = (use: typeof copier) => {
 							const k = memory();
 							const u = memory();
-							new Uint8Array(k.buffer).set(pattern(3, size));
-							new Uint8Array(u.buffer).set(pattern(11, size));
+							new Uint8Array(k.buffer).set(kernelBytes);
+							new Uint8Array(u.buffer).set(userBytes);
 							const c = use(k, u);
 							if (op === 'zero') c.zero(at, n);
 							else c[op](size - n - (at === 1000 ? 5 : 0), at, n);
