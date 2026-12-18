@@ -1,0 +1,1600 @@
+--- a/execute_cmd.c
++++ b/execute_cmd.c
+@@ -2865,6 +2865,8 @@
+ 	reap_dead_jobs (); \
+     } \
+   while (0)
++
++#include "residual.c"
+ 
+ /* Execute a FOR command.  The syntax is: FOR word_desc IN word_list;
+    DO command; DONE */
+@@ -2912,7 +2914,9 @@
+   if (for_command->flags & CMD_IGNORE_RETURN)
+     for_command->action->flags |= CMD_IGNORE_RETURN;
+ 
+-  for (retval = EXECUTION_SUCCESS; list; list = list->next)
++  retval = EXECUTION_SUCCESS;
++  list = res_for_try (for_command, list, &retval);
++  for (; list; list = list->next)
+     {
+       QUIT;
+ 
+@@ -3134,6 +3138,13 @@
+       return (EXECUTION_FAILURE);
+     }
+ 
++  if (res_arith_for_try (arith_for_command, &body_status))
++    {
++      loop_level--;
++      line_number = save_lineno;
++      return (body_status);
++    }
++
+   while (1)
+     {
+       /* Evaluate the test expression. */
+@@ -3676,8 +3687,6 @@
+ {
+   return (execute_while_or_until (while_command, CMD_UNTIL));
+ }
+-
+-#include "residual.c"
+ 
+ /* The body for both while and until.  The only difference between the
+    two is that the test value is treated differently.  TYPE is
+@@ -3698,7 +3707,7 @@
+   if (while_command->flags & CMD_IGNORE_RETURN)
+     while_command->action->flags |= CMD_IGNORE_RETURN;
+ 
+-  if (type == CMD_WHILE && res_loop_try (while_command))
++  if (type == CMD_WHILE && res_while_try (while_command, &body_status))
+     {
+       loop_level--;
+       return (body_status);
+--- a/residual.c
++++ b/residual.c
+@@ -1,9 +1,11 @@
+-/* guarded residual for a bounded while loop, included by execute_cmd.c
++/* guarded residual for bounded loops, included by execute_cmd.c
+  *
+- *   while [ $v OP N ]; do a=$((expr)); b=$((expr)); ...; done
++ *   while [ $v OP N ]; do stmts; done          while (( expr )); do stmts; done
++ *   for (( init; test; step )); do stmts; done  for v in words; do stmts; done
+  *
++ * stmts are `name=$((expr))` and `(( expr ))` joined by `;`.
+  * each guard is its own function so a count build attributes its instructions by name.
+- * a failed guard returns 0 before any state changed; the caller then runs bash's own loop.
++ * a failed guard returns before any state changed; the caller then runs bash's own loop.
+  * RES_MUT=n weakens guard n for the exactness suite; RES_STATS counts checks and failures. */
+ 
+ #include <stdint.h>
+@@ -16,45 +18,67 @@
+ 
+ #define RES_NV 8
+ #define RES_NS 8
+-#define RES_NO 48
++#define RES_NN 48
+ #define RES_LIM 1000000000000000000LL
+ 
+-enum { RO_K, RO_V, RO_ADD, RO_SUB, RO_MUL, RO_DIV, RO_MOD };
+-enum { RT_LT, RT_LE, RT_GT, RT_GE, RT_EQ, RT_NE };
+-enum { G_FLAGS, G_TRAPS, G_TREE, G_TEST, G_EXPR, G_NAME, G_CMD, G_IFS, G_VARS, G_POLL, G_DIV, G_N };
++enum { N_K, N_V, N_BIN, N_LAND, N_LOR, N_NOT, N_NEG, N_COND, N_COMMA, N_SET, N_PRE, N_POST };
++enum { B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_AND, B_OR, B_XOR, B_SHL, B_SHR, B_LT, B_LE, B_GT, B_GE, B_EQ, B_NE };
++enum { LP_WB, LP_WA, LP_AF, LP_FI };
++enum { SK_ASSIGN, SK_ARITH };
++enum { G_FLAGS, G_TRAPS, G_TREE, G_TEST, G_EXPR, G_NAME, G_CMD, G_IFS, G_VARS, G_FAIL, G_WORDS, G_POLL, G_DIV, G_N };
+ 
+-struct res_op
++struct res_node
+ {
+-  int t;
+-  int v;
++  int16_t a, b, c;
++  int8_t t, op;
+   int64_t k;
+ };
+ 
++struct res_expr
++{
++  struct res_node n[RES_NN];
++  int nn;
++  int root;
++};
++
+ struct res_stmt
+ {
++  int kind;
+   int target;
+-  int n;
+-  struct res_op op[RES_NO];
++  WORD_LIST *exp;
++  COMMAND *cmd;
++  struct res_expr e;
+ };
+ 
++struct res_vs
++{
++  int64_t val[RES_NV];
++  char dirty[RES_NV];
++  int birth[RES_NV];
++  int nbirth;
++};
++
+ struct res_loop
+ {
++  int kind;
+   char name[RES_NV][48];
+-  char assigned[RES_NV];
+-  int64_t val[RES_NV];
+-  int nv;
+-  int tv;
+-  int top;
++  char wr[RES_NV], aw[RES_NV], rd[RES_NV], need[RES_NV], exists[RES_NV];
++  struct res_vs s;
++  int nv, tv, top, lv, ns, has_assign, has_arith;
+   int64_t bound;
+-  int ns;
+-  struct res_stmt st[RES_NS];
+-  COMMAND *tests;
++  struct res_expr test, step;
++  WORD_LIST *testexp;
++  COMMAND *testcmd;
+   sh_builtin_func_t *testbi;
++  struct res_stmt st[RES_NS];
++  unsigned long iters;
++  int last_status;
++  const char *lastword;
+ };
+ 
+ #ifdef RES_STATS
+ static unsigned long res_chk[G_N], res_bad[G_N], res_entries, res_done, res_bailed, res_iters;
+-static const char *const res_gname[G_N] = { "flags", "traps", "tree", "test", "expr", "name", "cmd", "ifs", "vars", "poll", "div" };
++static const char *const res_gname[G_N] = { "flags", "traps", "tree", "test", "expr", "name", "cmd", "ifs", "vars", "fail", "words", "poll", "div" };
+ 
+ static void
+ res_report (void)
+@@ -157,21 +181,27 @@
+   const char *p;
+   const char *end;
+   struct res_loop *L;
+-  struct res_stmt *S;
++  struct res_expr *E;
+ };
+ 
+-static int res_expr (struct res_pr *);
++static int res_pcomma (struct res_pr *);
++static int res_passign (struct res_pr *);
+ 
+ static int
+-res_emit (struct res_pr *P, int t, int v, int64_t k)
++res_node (struct res_pr *P, int t, int op, int a, int b, int c, int64_t k)
+ {
+-  if (P->S->n >= RES_NO)
+-    return 0;
+-  P->S->op[P->S->n].t = t;
+-  P->S->op[P->S->n].v = v;
+-  P->S->op[P->S->n].k = k;
+-  P->S->n++;
+-  return 1;
++  struct res_node *n;
++
++  if (P->E->nn >= RES_NN)
++    return -1;
++  n = &P->E->n[P->E->nn];
++  n->t = t;
++  n->op = op;
++  n->a = a;
++  n->b = b;
++  n->c = c;
++  n->k = k;
++  return P->E->nn++;
+ }
+ 
+ static void
+@@ -181,104 +211,423 @@
+     P->p++;
+ }
+ 
++/* the character after the next token's first one, or 0 */
+ static int
+-res_factor (struct res_pr *P)
++res_at (struct res_pr *P, int i)
+ {
++  return P->p + i < P->end ? (unsigned char)P->p[i] : 0;
++}
++
++static int
++res_pname (struct res_pr *P)
++{
+   const char *b;
+-  int64_t k;
+   int v;
+ 
++  b = P->p;
++  while (P->p < P->end && (ISALNUM (*P->p) || *P->p == '_'))
++    P->p++;
++  v = res_intern (P->L, b, (int)(P->p - b));
++  if (v < 0 || res_at (P, 0) == '[')
++    return -1;
++  return v;
++}
++
++static int
++res_pprim (struct res_pr *P)
++{
++  int n, v, c;
++  int64_t k;
++
+   res_ws (P);
+-  if (P->p >= P->end)
+-    return 0;
+-  if (*P->p == '(')
++  c = res_at (P, 0);
++  if (c == '(')
+     {
+       P->p++;
+-      if (!res_expr (P))
+-	return 0;
++      n = res_pcomma (P);
+       res_ws (P);
+-      if (P->p >= P->end || *P->p != ')')
+-	return 0;
++      if (n < 0 || res_at (P, 0) != ')')
++	return -1;
+       P->p++;
+-      return 1;
++      return n;
+     }
+-  b = P->p;
+-  if (*b >= '0' && *b <= '9')
++  if (c >= '0' && c <= '9')
+     {
+       char num[24];
+-      int n;
++      int i;
+ 
+-      for (n = 0; P->p < P->end && *P->p >= '0' && *P->p <= '9'; P->p++, n++)
+-	if (n >= 18)
+-	  return 0;
++      for (i = 0; P->p < P->end && *P->p >= '0' && *P->p <= '9'; P->p++, i++)
++	if (i >= 18)
++	  return -1;
+ 	else
+-	  num[n] = *P->p;
+-      num[n] = 0;
+-      if (P->p < P->end && (ISALNUM (*P->p) || *P->p == '_'))
+-	return 0;
++	  num[i] = *P->p;
++      num[i] = 0;
++      if (ISALNUM (res_at (P, 0)) || res_at (P, 0) == '_' || res_at (P, 0) == '#' || res_at (P, 0) == '@')
++	return -1;
+       if (RES_M (22))
+ 	k = strtoll (num, 0, 10);
+       else if (!res_dec (num, &k, 0))
+-	return 0;
+-      return res_emit (P, RO_K, 0, k);
++	return -1;
++      return res_node (P, N_K, 0, 0, 0, 0, k);
+     }
+-  if (ISALPHA (*b) || *b == '_')
++  if (ISALPHA (c) || c == '_')
+     {
+-      while (P->p < P->end && (ISALNUM (*P->p) || *P->p == '_'))
+-	P->p++;
+-      v = res_intern (P->L, b, (int)(P->p - b));
++      v = res_pname (P);
+       if (v < 0)
+-	return 0;
+-      return res_emit (P, RO_V, v, 0);
++	return -1;
++      res_ws (P);
++      if ((res_at (P, 0) == '+' && res_at (P, 1) == '+') || (res_at (P, 0) == '-' && res_at (P, 1) == '-'))
++	{
++	  k = res_at (P, 0) == '+' ? 1 : -1;
++	  P->p += 2;
++	  P->L->wr[v] = P->L->aw[v] = P->L->rd[v] = 1;
++	  return res_node (P, N_POST, 0, v, 0, 0, k);
++	}
++      P->L->rd[v] = 1;
++      return res_node (P, N_V, 0, v, 0, 0, 0);
+     }
+-  return 0;
++  return -1;
+ }
+ 
+ static int
+-res_term (struct res_pr *P)
+-{
+-  int op;
++res_punary (struct res_pr *P)
++{
++  int n, c, v;
+ 
+-  if (!res_factor (P))
+-    return 0;
+-  for (;;)
++  res_ws (P);
++  c = res_at (P, 0);
++  if (c == '!')
+     {
++      if (res_at (P, 1) == '=')
++	return -1;
++      P->p++;
++      n = res_punary (P);
++      return n < 0 ? -1 : res_node (P, N_NOT, 0, n, 0, 0, 0);
++    }
++  if (c == '-' || c == '+')
++    {
++      if (res_at (P, 1) == c)
++	{
++	  if (!(ISALPHA (res_at (P, 2)) || res_at (P, 2) == '_'))
++	    return -1;
++	  P->p += 2;
++	  v = res_pname (P);
++	  if (v < 0)
++	    return -1;
++	  P->L->wr[v] = P->L->aw[v] = P->L->rd[v] = 1;
++	  return res_node (P, N_PRE, 0, v, 0, 0, c == '+' ? 1 : -1);
++	}
++      if (res_at (P, 1) == '=')
++	return -1;
++      P->p++;
++      n = res_punary (P);
++      if (n < 0)
++	return -1;
++      return c == '-' ? res_node (P, N_NEG, 0, n, 0, 0, 0) : n;
++    }
++  return res_pprim (P);
++}
++
++static int
++res_pmul (struct res_pr *P)
++{
++  int n, m, c;
++
++  n = res_punary (P);
++  while (n >= 0)
++    {
+       res_ws (P);
+-      if (P->p >= P->end || (*P->p != '*' && *P->p != '/' && *P->p != '%'))
+-	return 1;
+-      op = *P->p == '*' ? RO_MUL : (*P->p == '/' ? RO_DIV : RO_MOD);
++      c = res_at (P, 0);
++      if (c != '*' && c != '/' && c != '%')
++	return n;
++      if (res_at (P, 1) == '=')
++	return n;
++      if (c == '*' && res_at (P, 1) == '*')
++	{
++	  if (!RES_M (3))
++	    return -1;
++	  P->p++;
++	}
+       P->p++;
+-      if (RES_M (3) && op == RO_MUL && P->p < P->end && *P->p == '*')
+-	P->p++;
+-      if (!res_factor (P) || !res_emit (P, op, 0, 0))
+-	return 0;
++      m = res_punary (P);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_BIN, c == '*' ? B_MUL : (c == '/' ? B_DIV : B_MOD), n, m, 0, 0);
+     }
++  return -1;
+ }
+ 
+ static int
+-res_expr (struct res_pr *P)
++res_padd (struct res_pr *P)
+ {
+-  int op;
++  int n, m, c;
+ 
+-  if (!res_term (P))
+-    return 0;
+-  for (;;)
++  n = res_pmul (P);
++  while (n >= 0)
+     {
+       res_ws (P);
+-      if (P->p >= P->end || (*P->p != '+' && *P->p != '-'))
+-	return 1;
+-      op = *P->p == '+' ? RO_ADD : RO_SUB;
++      c = res_at (P, 0);
++      if (c != '+' && c != '-')
++	return n;
++      if (res_at (P, 1) == '=')
++	return n;
++      if (res_at (P, 1) == c)
++	return -1;
+       P->p++;
+-      if (!res_term (P) || !res_emit (P, op, 0, 0))
+-	return 0;
++      m = res_pmul (P);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_BIN, c == '+' ? B_ADD : B_SUB, n, m, 0, 0);
+     }
++  return -1;
+ }
+ 
++static int
++res_pshift (struct res_pr *P)
++{
++  int n, m, c;
++
++  n = res_padd (P);
++  while (n >= 0)
++    {
++      res_ws (P);
++      c = res_at (P, 0);
++      if ((c != '<' && c != '>') || res_at (P, 1) != c || res_at (P, 2) == '=')
++	return n;
++      P->p += 2;
++      m = res_padd (P);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_BIN, c == '<' ? B_SHL : B_SHR, n, m, 0, 0);
++    }
++  return -1;
++}
++
++static int
++res_prel (struct res_pr *P)
++{
++  int n, m, c, op, len;
++
++  n = res_pshift (P);
++  while (n >= 0)
++    {
++      res_ws (P);
++      c = res_at (P, 0);
++      if ((c != '<' && c != '>') || res_at (P, 1) == c)
++	return n;
++      len = res_at (P, 1) == '=' ? 2 : 1;
++      op = c == '<' ? (len == 2 ? B_LE : B_LT) : (len == 2 ? B_GE : B_GT);
++      P->p += len;
++      m = res_pshift (P);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_BIN, op, n, m, 0, 0);
++    }
++  return -1;
++}
++
++static int
++res_peq (struct res_pr *P)
++{
++  int n, m, c;
++
++  n = res_prel (P);
++  while (n >= 0)
++    {
++      res_ws (P);
++      c = res_at (P, 0);
++      if ((c != '=' && c != '!') || res_at (P, 1) != '=')
++	return n;
++      P->p += 2;
++      m = res_prel (P);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_BIN, c == '=' ? B_EQ : B_NE, n, m, 0, 0);
++    }
++  return -1;
++}
++
++/* one binary level with a single-character operator that is not the start of a longer one */
++static int
++res_pbit (struct res_pr *P, int level)
++{
++  int n, m, c, want, op;
++
++  n = level == 0 ? res_peq (P) : res_pbit (P, level - 1);
++  want = level == 0 ? '&' : (level == 1 ? '^' : '|');
++  op = level == 0 ? B_AND : (level == 1 ? B_XOR : B_OR);
++  while (n >= 0)
++    {
++      res_ws (P);
++      c = res_at (P, 0);
++      if (c != want || res_at (P, 1) == '=' || (c != '^' && res_at (P, 1) == c))
++	return n;
++      P->p++;
++      m = level == 0 ? res_peq (P) : res_pbit (P, level - 1);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_BIN, op, n, m, 0, 0);
++    }
++  return -1;
++}
++
++static int
++res_pland (struct res_pr *P)
++{
++  int n, m;
++
++  n = res_pbit (P, 2);
++  while (n >= 0)
++    {
++      res_ws (P);
++      if (res_at (P, 0) != '&' || res_at (P, 1) != '&')
++	return n;
++      P->p += 2;
++      m = res_pbit (P, 2);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_LAND, 0, n, m, 0, 0);
++    }
++  return -1;
++}
++
++static int
++res_plor (struct res_pr *P)
++{
++  int n, m;
++
++  n = res_pland (P);
++  while (n >= 0)
++    {
++      res_ws (P);
++      if (res_at (P, 0) != '|' || res_at (P, 1) != '|')
++	return n;
++      P->p += 2;
++      m = res_pland (P);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_LOR, 0, n, m, 0, 0);
++    }
++  return -1;
++}
++
++static int
++res_pcond (struct res_pr *P)
++{
++  int n, a, b;
++
++  n = res_plor (P);
++  if (n < 0)
++    return -1;
++  res_ws (P);
++  if (res_at (P, 0) != '?')
++    return n;
++  P->p++;
++  a = res_pcomma (P);
++  res_ws (P);
++  if (a < 0 || res_at (P, 0) != ':')
++    return -1;
++  P->p++;
++  b = res_pcond (P);
++  if (b < 0)
++    return -1;
++  return res_node (P, N_COND, 0, n, a, b, 0);
++}
++
++static int
++res_passign (struct res_pr *P)
++{
++  const char *save, *q;
++  int v, op, len, rhs, c;
++
++  res_ws (P);
++  c = res_at (P, 0);
++  if (!(ISALPHA (c) || c == '_'))
++    return res_pcond (P);
++  save = P->p;
++  v = res_pname (P);
++  if (v < 0)
++    return -1;
++  res_ws (P);
++  q = P->p;
++  op = -2;
++  len = 0;
++  if (q[0] == '=' && (q + 1 >= P->end || q[1] != '='))
++    {
++      op = -1;
++      len = 1;
++    }
++  else if (q + 1 < P->end && q[1] == '=' && strchr ("+-*/%&|^", q[0]))
++    {
++      op = q[0] == '+' ? B_ADD : (q[0] == '-' ? B_SUB : (q[0] == '*' ? B_MUL : (q[0] == '/' ? B_DIV : (q[0] == '%' ? B_MOD : (q[0] == '&' ? B_AND : (q[0] == '|' ? B_OR : B_XOR))))));
++      len = 2;
++    }
++  else if (q + 2 < P->end && q[2] == '=' && ((q[0] == '<' && q[1] == '<') || (q[0] == '>' && q[1] == '>')))
++    {
++      op = q[0] == '<' ? B_SHL : B_SHR;
++      len = 3;
++    }
++  if (op == -2)
++    {
++      P->p = save;
++      return res_pcond (P);
++    }
++  P->p = q + len;
++  rhs = res_passign (P);
++  if (rhs < 0)
++    return -1;
++  P->L->wr[v] = P->L->aw[v] = 1;
++  if (op >= 0)
++    P->L->rd[v] = 1;
++  return res_node (P, N_SET, op, v, rhs, 0, 0);
++}
++
++static int
++res_pcomma (struct res_pr *P)
++{
++  int n, m;
++
++  n = res_passign (P);
++  while (n >= 0)
++    {
++      res_ws (P);
++      if (res_at (P, 0) != ',')
++	return n;
++      P->p++;
++      m = res_passign (P);
++      if (m < 0)
++	return -1;
++      n = res_node (P, N_COMMA, 0, n, m, 0, 0);
++    }
++  return -1;
++}
++
++static int
++res_parse (struct res_loop *L, struct res_expr *E, const char *s, const char *end)
++{
++  struct res_pr P;
++
++  P.p = s;
++  P.end = end;
++  P.L = L;
++  P.E = E;
++  E->nn = 0;
++  E->root = res_pcomma (&P);
++  res_ws (&P);
++  return E->root >= 0 && P.p == P.end;
++}
++
++/* the single word of an arithmetic expression list, or 0 */
++static const char *
++res_expword (WORD_LIST *w)
++{
++  return w && !w->next && w->word && w->word->word ? w->word->word : 0;
++}
++
+ /* name=$((expr)), nothing else in the word */
+ static int
+ res_stmt_parse (struct res_loop *L, struct res_stmt *S, const char *w)
+ {
+-  struct res_pr P;
+   const char *eq;
+   size_t len;
+ 
+@@ -291,30 +640,38 @@
+   S->target = res_intern (L, w, (int)(eq - w));
+   if (S->target < 0)
+     return 0;
+-  L->assigned[S->target] = 1;
+-  P.p = eq + 4;
+-  P.end = w + len - 2;
+-  P.L = L;
+-  P.S = S;
+-  S->n = 0;
+-  if (!res_expr (&P))
+-    return 0;
+-  res_ws (&P);
+-  return P.p == P.end;
++  L->wr[S->target] = 1;
++  return res_parse (L, &S->e, eq + 4, w + len - 2);
+ }
+ 
+ __attribute__ ((noinline)) static int
+ res_g_expr (struct res_loop *L, COMMAND **body, int nb)
+ {
+   int i, bad;
++  const char *w;
++  struct res_stmt *S;
+ 
+   bad = 0;
+   for (i = 0; i < nb && !bad; i++)
+     {
+-      WORD_LIST *w = body[i]->value.Simple->words;
++      S = &L->st[i];
++      S->cmd = body[i];
++      if (body[i]->type == cm_arith)
++	{
++	  S->kind = SK_ARITH;
++	  S->exp = body[i]->value.Arith->exp;
++	  w = res_expword (S->exp);
++	  L->has_arith = 1;
++	  bad = !w || !res_parse (L, &S->e, w, w + strlen (w));
++	}
++      else
++	{
++	  WORD_LIST *wl = body[i]->value.Simple->words;
+ 
+-      if (!w || w->next || !w->word || !w->word->word || !res_stmt_parse (L, &L->st[i], w->word->word))
+-	bad = 1;
++	  S->kind = SK_ASSIGN;
++	  L->has_assign = 1;
++	  bad = !wl || wl->next || !wl->word || !wl->word->word || !res_stmt_parse (L, S, wl->word->word);
++	}
+     }
+   L->ns = nb;
+   return RES_G (G_EXPR, bad);
+@@ -332,6 +689,13 @@
+   return RES_G (G_TRAPS, (!RES_M (12) && signal_is_trapped (DEBUG_TRAP)) || (!RES_M (13) && any_signals_trapped () > 0));
+ }
+ 
++/* a failing arithmetic statement runs the ERR trap and exits under set -e */
++__attribute__ ((noinline)) static int
++res_g_fail (struct res_loop *L)
++{
++  return RES_G (G_FAIL, L->has_arith && !RES_M (28) && (exit_immediately_on_error || (signal_is_trapped (ERROR_TRAP) && signal_is_ignored (ERROR_TRAP) == 0)));
++}
++
+ #define RES_CMDOK (CMD_IGNORE_RETURN | CMD_TRY_OPTIMIZING)
+ 
+ static int
+@@ -345,19 +709,37 @@
+ 	return 0;
+       return res_flatten (c->value.Connection->first, out, n) && res_flatten (c->value.Connection->second, out, n);
+     }
+-  if (c->type != cm_simple || *n >= RES_NS + 1)
++  if (*n >= RES_NS + 1)
+     return 0;
+-  if ((!RES_M (25) && (c->value.Simple->flags & ~RES_CMDOK)) || (!RES_M (1) && c->value.Simple->redirects))
++  if (c->type == cm_arith)
++    {
++      if (!RES_M (25) && (c->value.Arith->flags & ~RES_CMDOK))
++	return 0;
++    }
++  else if (c->type == cm_simple)
++    {
++      if ((!RES_M (25) && (c->value.Simple->flags & ~RES_CMDOK)) || (!RES_M (1) && c->value.Simple->redirects))
++	return 0;
++    }
++  else
+     return 0;
+   out[(*n)++] = c;
+   return 1;
+ }
+ 
++/* test (while only) first in body, then the statements; nt is 1 or 0 */
+ __attribute__ ((noinline)) static int
+-res_g_tree (WHILE_COM *w, COMMAND **body, int *nb)
++res_g_tree (struct res_loop *L, COMMAND *test, COMMAND *action, COMMAND **body, int *nb)
+ {
++  int bad, nt;
++
+   *nb = 0;
+-  return RES_G (G_TREE, !res_flatten (w->test, body, nb) || *nb != 1 || w->test->type != cm_simple || !res_flatten (w->action, body, nb) || *nb < 2);
++  nt = test ? 1 : 0;
++  bad = 0;
++  if (test)
++    bad = !res_flatten (test, body, nb) || *nb != 1 || test->type != (L->kind == LP_WA ? cm_arith : cm_simple);
++  bad = bad || !res_flatten (action, body, nb) || *nb < nt + 1;
++  return RES_G (G_TREE, bad);
+ }
+ 
+ /* [ $v OP N ] */
+@@ -383,6 +765,8 @@
+ 	  L->tv = res_intern (L, s + 1, (int)strlen (s + 1));
+ 	  if (L->tv < 0)
+ 	    break;
++	  L->need[L->tv] = 1;
++	  L->rd[L->tv] = 1;
+ 	}
+       if (i == 2)
+ 	{
+@@ -390,8 +774,9 @@
+ 	    ;
+ 	  if (L->top == 6)
+ 	    break;
+-	  if (RES_M (2) && L->top == RT_LE)
+-	    L->top = RT_LT;
++	  L->top += B_LT;
++	  if (RES_M (2) && L->top == B_LE)
++	    L->top = B_LT;
+ 	}
+       if (i == 3 && !res_dec (s, &L->bound, 1))
+ 	break;
+@@ -401,7 +786,28 @@
+   return RES_G (G_TEST, bad);
+ }
+ 
++/* the arithmetic test of a while or a for, and the step of a for */
+ __attribute__ ((noinline)) static int
++res_g_exprs (struct res_loop *L, WORD_LIST *test, WORD_LIST *step)
++{
++  const char *w;
++  int bad;
++
++  bad = 0;
++  w = res_expword (test);
++  if (!w || !res_parse (L, &L->test, w, w + strlen (w)))
++    bad = 1;
++  L->testexp = test;
++  if (step)
++    {
++      w = res_expword (step);
++      if (!w || !res_parse (L, &L->step, w, w + strlen (w)))
++	bad = 1;
++    }
++  return RES_G (G_EXPR, bad);
++}
++
++__attribute__ ((noinline)) static int
+ res_g_cmd (struct res_loop *L)
+ {
+   L->testbi = find_shell_builtin ("[");
+@@ -423,7 +829,26 @@
+   return RES_G (G_IFS, bad);
+ }
+ 
++/* every word is a canonical decimal when the loop variable is read by an expression */
+ __attribute__ ((noinline)) static int
++res_g_words (struct res_loop *L, WORD_LIST *list)
++{
++  int64_t x;
++  int bad;
++
++  bad = 0;
++  if (L->rd[L->lv])
++    for (; list && !bad; list = list->next)
++      {
++	if (RES_M (30))
++	  continue;
++	if (!list->word || !list->word->word || !res_dec (list->word->word, &x, 1))
++	  bad = 1;
++      }
++  return RES_G (G_WORDS, bad);
++}
++
++__attribute__ ((noinline)) static int
+ res_g_vars (struct res_loop *L)
+ {
+   SHELL_VAR *v;
+@@ -433,150 +858,365 @@
+   for (i = 0; i < L->nv && !bad; i++)
+     {
+       v = find_variable_noref (L->name[i]);
+-      if (!v && RES_M (27))
+-	L->val[i] = 0;
+-      else if (!v)
++      L->exists[i] = v != 0;
++      if (L->kind == LP_FI && i == L->lv)
++	{
++	  if (!RES_M (31) && ((v && (readonly_p (v) || noassign_p (v) || nameref_p (v) || v->dynamic_value || v->assign_func)) || L->wr[i]))
++	    bad = 1;
++	  continue;
++	}
++      if (v && !RES_M (11) && (v->dynamic_value || v->assign_func))
+ 	bad = 1;
+-      else if (!RES_M (11) && (v->dynamic_value || v->assign_func))
++      else if (v && !RES_M (5) && readonly_p (v) && L->wr[i])
+ 	bad = 1;
+-      else if (!RES_M (5) && readonly_p (v) && L->assigned[i])
+-	bad = 1;
+-      else if (RES_M (8) && (invisible_p (v) || !v->value))
+-	L->val[i] = 0;
+-      else if (invisible_p (v) || !v->value)
+-	bad = 1;
++      else if (!v || invisible_p (v) || !v->value)
++	{
++	  if (L->need[i] && !(v ? RES_M (8) : RES_M (27)))
++	    bad = 1;
++	  else if (v && !RES_M (32) && nameref_p (v))
++	    bad = 1;
++	  else if (!RES_M (29) && unbound_vars_is_error)
++	    bad = 1;
++	  else
++	    L->s.val[i] = 0;
++	}
+       else if (RES_M (7))
+ 	{
+ 	  char *e;
+ 
+-	  L->val[i] = strtoimax (v->value, &e, 10);
++	  L->s.val[i] = strtoimax (v->value, &e, 10);
+ 	}
+-      else if (!res_dec (v->value, &L->val[i], 1))
++      else if (!res_dec (v->value, &L->s.val[i], 1))
+ 	bad = 1;
+     }
+   return RES_G (G_VARS, bad);
+ }
+ 
+ static int
+-res_eval (const struct res_stmt *S, const int64_t *val, int64_t *out)
++res_bin (int op, int64_t x, int64_t y, int64_t *out)
+ {
+-  int64_t st[RES_NO];
+-  int sp, i;
+   uint64_t a, b;
+ 
+-  sp = 0;
+-  for (i = 0; i < S->n; i++)
++  a = (uint64_t)x;
++  b = (uint64_t)y;
++  switch (op)
+     {
+-      switch (S->op[i].t)
++    case B_ADD:
++      *out = (int64_t)(a + b);
++      break;
++    case B_SUB:
++      *out = (int64_t)(a - b);
++      break;
++    case B_MUL:
++      *out = (int64_t)(a * b);
++      break;
++    case B_DIV:
++    case B_MOD:
++      if (RES_G (G_DIV, y == 0 || (y == -1 && x == INT64_MIN)) && !RES_M (16))
++	return 0;
++      *out = op == B_DIV ? x / y : x % y;
++      break;
++    case B_AND:
++      *out = x & y;
++      break;
++    case B_OR:
++      *out = x | y;
++      break;
++    case B_XOR:
++      *out = x ^ y;
++      break;
++    case B_SHL:
++      *out = (int64_t)(a << (b & 63));
++      break;
++    case B_SHR:
++      *out = x >> (b & 63);
++      break;
++    case B_LT:
++      *out = x < y;
++      break;
++    case B_LE:
++      *out = x <= y;
++      break;
++    case B_GT:
++      *out = x > y;
++      break;
++    case B_GE:
++      *out = x >= y;
++      break;
++    case B_EQ:
++      *out = x == y;
++      break;
++    default:
++      *out = x != y;
++      break;
++    }
++  return 1;
++}
++
++static void
++res_put (struct res_loop *L, int slot, int64_t v)
++{
++  L->s.val[slot] = v;
++  if (!L->s.dirty[slot])
++    {
++      L->s.dirty[slot] = 1;
++      if (!L->exists[slot])
++	L->s.birth[slot] = ++L->s.nbirth;
++    }
++}
++
++/* evaluates left to right like bash's evaluator; a branch that bash skips is not evaluated */
++static int
++res_ev (const struct res_expr *E, int i, struct res_loop *L, int64_t *out)
++{
++  const struct res_node *n;
++  int64_t x, y;
++
++  n = &E->n[i];
++  switch (n->t)
++    {
++    case N_K:
++      *out = n->k;
++      return 1;
++    case N_V:
++      *out = L->s.val[n->a];
++      return 1;
++    case N_BIN:
++      if (!res_ev (E, n->a, L, &x) || !res_ev (E, n->b, L, &y))
++	return 0;
++      return res_bin (n->op, x, y, out);
++    case N_LAND:
++      if (!res_ev (E, n->a, L, &x))
++	return 0;
++      if (x == 0 && !RES_M (23))
+ 	{
+-	case RO_K:
+-	  st[sp++] = S->op[i].k;
+-	  break;
+-	case RO_V:
+-	  st[sp++] = val[S->op[i].v];
+-	  break;
+-	default:
+-	  sp--;
+-	  a = (uint64_t)st[sp - 1];
+-	  b = (uint64_t)st[sp];
+-	  switch (S->op[i].t)
+-	    {
+-	    case RO_ADD:
+-	      st[sp - 1] = (int64_t)(a + b);
+-	      break;
+-	    case RO_SUB:
+-	      st[sp - 1] = (int64_t)(a - b);
+-	      break;
+-	    case RO_MUL:
+-	      st[sp - 1] = (int64_t)(a * b);
+-	      break;
+-	    default:
+-	      if (RES_G (G_DIV, st[sp] == 0 || (st[sp] == -1 && st[sp - 1] == INT64_MIN)) && !RES_M (16))
+-		return 0;
+-	      st[sp - 1] = S->op[i].t == RO_DIV ? st[sp - 1] / st[sp] : st[sp - 1] % st[sp];
+-	      break;
+-	    }
++	  *out = 0;
++	  return 1;
+ 	}
++      if (!res_ev (E, n->b, L, &y))
++	return 0;
++      *out = x != 0 && y != 0;
++      return 1;
++    case N_LOR:
++      if (!res_ev (E, n->a, L, &x))
++	return 0;
++      if (x != 0)
++	{
++	  *out = 1;
++	  return 1;
++	}
++      if (!res_ev (E, n->b, L, &y))
++	return 0;
++      *out = y != 0;
++      return 1;
++    case N_NOT:
++      if (!res_ev (E, n->a, L, &x))
++	return 0;
++      *out = x == 0;
++      return 1;
++    case N_NEG:
++      if (!res_ev (E, n->a, L, &x))
++	return 0;
++      *out = (int64_t)(0 - (uint64_t)x);
++      return 1;
++    case N_COND:
++      if (!res_ev (E, n->a, L, &x))
++	return 0;
++      return res_ev (E, x ? n->b : n->c, L, out);
++    case N_COMMA:
++      if (!res_ev (E, n->a, L, &x))
++	return 0;
++      return res_ev (E, n->b, L, out);
++    case N_SET:
++      x = L->s.val[n->a];
++      if (!res_ev (E, n->b, L, &y))
++	return 0;
++      if (n->op >= 0 && !res_bin (n->op, x, y, &y))
++	return 0;
++      res_put (L, n->a, y);
++      *out = y;
++      return 1;
++    default:
++      x = L->s.val[n->a];
++      y = (int64_t)((uint64_t)x + (uint64_t)n->k);
++      res_put (L, n->a, y);
++      *out = n->t == N_PRE ? y : x;
++      return 1;
+     }
+-  *out = st[0];
++}
++
++static int
++res_body (struct res_loop *L)
++{
++  struct res_stmt *S;
++  int i;
++  int64_t r;
++
++  for (i = 0; i < L->ns; i++)
++    {
++      S = &L->st[i];
++      if (!res_ev (&S->e, S->e.root, L, &r))
++	return 0;
++      if (S->kind == SK_ASSIGN)
++	{
++	  res_put (L, S->target, r);
++	  L->last_status = 0;
++	}
++      else
++	L->last_status = r == 0;
++    }
+   return 1;
+ }
+ 
++/* end of an iteration: 1 when the loop must hand back to bash at this boundary */
+ static int
+-res_cmp (int op, int64_t a, int64_t b)
++res_after (struct res_loop *L)
+ {
+-  switch (op)
++  int j, stop;
++
++  stop = 0;
++  L->iters++;
++  for (j = 0; j < L->nv; j++)
++    if (L->s.dirty[j] && (L->s.val[j] >= RES_LIM || L->s.val[j] <= -RES_LIM))
++      stop = 1;
++  if (!RES_M (17) && (L->iters & 1023) == 0)
+     {
+-    case RT_LT:
+-      return a < b;
+-    case RT_LE:
+-      return a <= b;
+-    case RT_GT:
+-      return a > b;
+-    case RT_GE:
+-      return a >= b;
+-    case RT_EQ:
+-      return a == b;
+-    default:
+-      return a != b;
++#ifdef RES_STATS
++      res_chk[G_POLL]++;
++#endif
++      if (terminating_signal || interrupt_state)
++	{
++#ifdef RES_STATS
++	  res_bad[G_POLL]++;
++#endif
++	  stop = 1;
++	}
+     }
++  return stop;
+ }
+ 
+ static void
+-res_bind (struct res_loop *L)
++res_bind1 (struct res_loop *L, int i)
+ {
+   char *t;
+-  int i;
+ 
++  if (L->kind == LP_FI && i == L->lv)
++    {
++      bind_variable (L->name[i], (char *)L->lastword, 0);
++      return;
++    }
++  t = itos (L->s.val[i]);
++  if (L->aw[i])
++    bind_int_variable (L->name[i], t, 0);
++  else
++    bind_variable (L->name[i], t, 0);
++  free (t);
++}
++
++/* variables the loop created go in the order it created them, then the rest */
++static void
++res_bind (struct res_loop *L)
++{
++  int n, i;
++
++  if (L->kind == LP_FI && L->iters > 0)
++    L->s.dirty[L->lv] = 1;
++  if (!RES_M (33))
++    for (n = 1; n <= L->s.nbirth; n++)
++      for (i = 0; i < L->nv; i++)
++	if (L->s.dirty[i] && L->s.birth[i] == n)
++	  res_bind1 (L, i);
+   for (i = 0; i < L->nv; i++)
+-    if (L->assigned[i])
+-      {
+-	t = itos (L->val[i]);
+-	bind_variable (L->name[i], t, 0);
+-	free (t);
+-      }
++    if (L->s.dirty[i] && (RES_M (33) || L->s.birth[i] == 0))
++      res_bind1 (L, i);
+ }
+ 
+-/* what the last test of a finished loop leaves behind: $_, PIPESTATUS, the printed command and the builtin pointers */
++/* what bash keeps as the printed command for $BASH_COMMAND once this command has run */
+ static void
+-res_exit_state (struct res_loop *L, unsigned long iters)
++res_printed (COMMAND *c, WORD_LIST *exp)
+ {
+-  SIMPLE_COM *sc;
++  command_string_index = 0;
++  if (c && c->type == cm_simple)
++    print_simple_command (c->value.Simple);
++  else
++    print_arith_command (exp);
++  if (!RES_M (20) && signal_in_progress (DEBUG_TRAP) == 0 && running_trap == 0)
++    {
++      FREE (the_printed_command_except_trap);
++      the_printed_command_except_trap = the_printed_command ? savestring (the_printed_command) : (char *)NULL;
++    }
++}
++
++static void
++res_line (int line)
++{
+   int save;
+ 
+-  sc = L->tests->value.Simple;
++  save = line_number;
++  SET_LINE_NUMBER (line);
++  line_number = save;
++}
++
++/* what the last test of a finished [ ] loop leaves behind: $_, PIPESTATUS, the printed command and the builtin pointers */
++static void
++res_exit_state (struct res_loop *L)
++{
++  SIMPLE_COM *sc;
++
++  sc = L->testcmd->value.Simple;
+   if (!RES_M (18))
+     bind_lastarg ("]");
+   if (!RES_M (19))
+     set_pipestatus_from_exit (EXECUTION_FAILURE);
+   special_builtin_failed = 0;
+   last_command_subst_pid = NO_PID;
+-  last_shell_builtin = iters > 0 ? L->testbi : this_shell_builtin;
++  last_shell_builtin = L->iters > 0 ? L->testbi : this_shell_builtin;
+   this_shell_builtin = L->testbi;
+-  command_string_index = 0;
+-  print_simple_command (sc);
+-  if (!RES_M (20) && signal_in_progress (DEBUG_TRAP) == 0 && running_trap == 0)
++  res_printed (L->testcmd, 0);
++  res_line (sc->line);
++}
++
++/* state at the end of the loop (done) or at an iteration boundary where bash takes over */
++static void
++res_leave (struct res_loop *L, int done)
++{
++  struct res_stmt *last;
++
++  if (L->kind == LP_WB)
+     {
+-      FREE (the_printed_command_except_trap);
+-      the_printed_command_except_trap = the_printed_command ? savestring (the_printed_command) : (char *)NULL;
++      if (done)
++	res_exit_state (L);
++      return;
+     }
+-  save = line_number;
+-  SET_LINE_NUMBER (sc->line);
+-  line_number = save;
+-  if (job_control == 0 || interactive_shell == 0)
+-    reap_dead_jobs ();
++  last = L->iters > 0 ? &L->st[L->ns - 1] : 0;
++  if (last)
++    {
++      if (L->has_assign && !RES_M (35))
++	{
++	  bind_lastarg ((char *)NULL);
++	  last_command_subst_pid = NO_PID;
++	}
++      if (L->kind != LP_WA && !RES_M (36))
++	set_pipestatus_from_exit (L->last_status);
++    }
++  if (!done)
++    return;
++  if (L->kind == LP_WA)
++    {
++      if (!RES_M (36))
++	set_pipestatus_from_exit (EXECUTION_FAILURE);
++      res_printed (0, L->testexp);
++    }
++  else if (L->kind == LP_AF)
++    res_printed (0, L->testexp);
++  else if (last)
++    res_printed (last->cmd, last->exp);
+ }
+ 
+-/* returns 1 when the loop ran to its end, 0 when bash must run it (nothing changed, or the state is at an iteration boundary) */
+ static int
+-res_loop_try (WHILE_COM *wc)
++res_enter (void)
+ {
+   static int off = -1;
+-  struct res_loop L;
+-  COMMAND *body[RES_NS + 1];
+-  unsigned long iters;
+-  int nb, i, j, stop, failed;
+-  int64_t save[RES_NV], r;
+ 
+   if (off < 0)
+     {
+@@ -587,79 +1227,232 @@
+       atexit (res_report);
+ #endif
+     }
+-  if (off)
++#ifdef RES_STATS
++  if (!off)
++    res_entries++;
++#endif
++  return !off;
++}
++
++/* a body whose first command is neither an arithmetic command nor a name=$((expr)) assignment is not ours: leave before any setup */
++static int
++res_quick (COMMAND *c)
++{
++  const char *w;
++
++  while (c && c->type == cm_connection)
++    c = c->value.Connection->first;
++  if (!c)
+     return 0;
++  if (c->type == cm_arith)
++    return 1;
++  if (c->type != cm_simple || !c->value.Simple->words || !c->value.Simple->words->word)
++    return 0;
++  w = c->value.Simple->words->word->word;
++  return w && strstr (w, "=$((") != 0;
++}
++
++/* the guards every loop shares, before its own */
++static int
++res_common (struct res_loop *L)
++{
++  memset (L, 0, sizeof (*L));
++  L->tv = L->lv = -1;
++  return !res_g_flags () && !res_g_traps ();
++}
++
++static void
++res_finish (struct res_loop *L, int done)
++{
+ #ifdef RES_STATS
+-  res_entries++;
++  res_iters += L->iters;
++  if (done)
++    res_done++;
++  else
++    res_bailed++;
+ #endif
+-  memset (&L, 0, sizeof (L));
+-  L.tv = -1;
+-  if (res_g_flags () || res_g_traps ())
++  res_bind (L);
++  res_leave (L, done);
++  if (done && (job_control == 0 || interactive_shell == 0))
++    reap_dead_jobs ();
++}
++
++/* returns 1 when the loop ran to its end, 0 when bash must run it (nothing changed, or the state is at an iteration boundary) */
++static int
++res_while_try (WHILE_COM *wc, int *status)
++{
++  struct res_loop L;
++  struct res_vs snap;
++  COMMAND *body[RES_NS + 1];
++  int nb, done, stop, failed, ok, last0;
++  int64_t r;
++
++  if (!res_quick (wc->action) || !res_enter () || !res_common (&L))
+     return 0;
+-  if (res_g_tree (wc, body, &nb))
++  L.kind = wc->test->type == cm_arith ? LP_WA : LP_WB;
++  if (res_g_tree (&L, wc->test, wc->action, body, &nb))
+     return 0;
+-  L.tests = body[0];
+-  if (res_g_test (&L, body[0]))
++  L.testcmd = body[0];
++  if (L.kind == LP_WB)
++    {
++      if (res_g_test (&L, body[0]))
++	return 0;
++    }
++  else
++    {
++      if (res_g_exprs (&L, body[0]->value.Arith->exp, 0))
++	return 0;
++    }
++  if (res_g_expr (&L, body + 1, nb - 1) || res_g_fail (&L))
+     return 0;
+-  if (res_g_expr (&L, body + 1, nb - 1))
++  if (L.kind == LP_WB && (res_g_cmd (&L) || res_g_ifs ()))
+     return 0;
+-  if (res_g_cmd (&L) || res_g_ifs () || res_g_vars (&L))
++  if (res_g_vars (&L))
+     return 0;
+ 
+-  iters = 0;
+-  stop = failed = 0;
+-  while (res_cmp (L.top, L.val[L.tv], L.bound))
++  done = stop = failed = 0;
++  last0 = 0;
++  for (;;)
+     {
+-      memcpy (save, L.val, sizeof (save));
+-      for (i = 0; i < L.ns; i++)
++      snap = L.s;
++      last0 = L.last_status;
++      if (L.kind == LP_WB)
++	ok = res_bin (L.top, L.s.val[L.tv], L.bound, &r);
++      else
++	ok = res_ev (&L.test, L.test.root, &L, &r);
++      if (!ok)
+ 	{
+-	  if (!res_eval (&L.st[i], L.val, &r))
+-	    {
+-	      failed = 1;
+-	      break;
+-	    }
+-	  L.val[L.st[i].target] = r;
++	  failed = 1;
++	  break;
+ 	}
+-      if (failed)
++      if (r == 0)
+ 	{
+-	  memcpy (L.val, save, sizeof (save));
++	  done = 1;
+ 	  break;
+ 	}
+-      iters++;
+-      for (j = 0; j < L.nv; j++)
+-	if (L.assigned[j] && (L.val[j] >= RES_LIM || L.val[j] <= -RES_LIM))
++      if (!res_body (&L))
++	{
++	  failed = 1;
++	  break;
++	}
++      if (res_after (&L))
++	{
+ 	  stop = 1;
+-      if (!RES_M (17) && (iters & 1023) == 0)
++	  break;
++	}
++    }
++  if (failed)
++    {
++      L.s = snap;
++      L.last_status = last0;
++    }
++  res_finish (&L, done);
++  *status = L.iters > 0 ? L.last_status : EXECUTION_SUCCESS;
++  return done;
++}
++
++/* bash has run the init expression; returns 1 when the loop ran to its end */
++static int
++res_arith_for_try (ARITH_FOR_COM *ac, int *status)
++{
++  struct res_loop L;
++  struct res_vs snap;
++  COMMAND *body[RES_NS + 1];
++  int nb, done, stop, failed, last0;
++  int64_t r;
++
++  if (!res_quick (ac->action) || !res_enter () || !res_common (&L))
++    return 0;
++  L.kind = LP_AF;
++  if (res_g_tree (&L, 0, ac->action, body, &nb))
++    return 0;
++  if (res_g_exprs (&L, ac->test, ac->step) || res_g_expr (&L, body, nb) || res_g_fail (&L) || res_g_vars (&L))
++    return 0;
++
++  done = stop = failed = 0;
++  for (;;)
++    {
++      snap = L.s;
++      last0 = L.last_status;
++      if (!res_ev (&L.test, L.test.root, &L, &r))
+ 	{
+-#ifdef RES_STATS
+-	  res_chk[G_POLL]++;
+-#endif
+-	  if (terminating_signal || interrupt_state)
+-	    {
+-#ifdef RES_STATS
+-	      res_bad[G_POLL]++;
+-#endif
+-	      stop = 1;
+-	    }
++	  failed = 1;
++	  break;
+ 	}
+-      if (stop)
+-	break;
++      if (r == 0)
++	{
++	  done = 1;
++	  break;
++	}
++      if (!res_body (&L) || !res_ev (&L.step, L.step.root, &L, &r))
++	{
++	  failed = 1;
++	  break;
++	}
++      if (res_after (&L))
++	{
++	  stop = 1;
++	  break;
++	}
+     }
+-#ifdef RES_STATS
+-  res_iters += iters;
+-#endif
+-  if (iters > 0)
+-    res_bind (&L);
+-  if (failed || stop)
++  if (failed)
+     {
+-#ifdef RES_STATS
+-      res_bailed++;
+-#endif
+-      return 0;
++      L.s = snap;
++      L.last_status = last0;
+     }
+-#ifdef RES_STATS
+-  res_done++;
+-#endif
+-  res_exit_state (&L, iters);
+-  return 1;
++  res_finish (&L, done);
++  *status = L.iters > 0 ? L.last_status : EXECUTION_SUCCESS;
++  return done;
+ }
++
++/* list is the expanded word list; returns the words bash still has to run, and sets status when the loop is finished */
++static WORD_LIST *
++res_for_try (FOR_COM *fc, WORD_LIST *list, int *status)
++{
++  struct res_loop L;
++  struct res_vs snap;
++  COMMAND *body[RES_NS + 1];
++  WORD_LIST *w;
++  int nb, last0;
++  int64_t x;
++
++  if (!list || !res_quick (fc->action) || !res_enter () || !res_common (&L))
++    return list;
++  L.kind = LP_FI;
++  L.lv = res_intern (&L, fc->name->word, (int)strlen (fc->name->word));
++  if (L.lv < 0 || res_g_tree (&L, 0, fc->action, body, &nb))
++    return list;
++  if (res_g_expr (&L, body, nb) || res_g_fail (&L) || res_g_words (&L, list) || res_g_vars (&L))
++    return list;
++  if (!L.s.nbirth && !L.exists[L.lv])
++    L.s.birth[L.lv] = L.s.nbirth = 1;
++
++  w = list;
++  last0 = 0;
++  for (; w; w = w->next)
++    {
++      snap = L.s;
++      last0 = L.last_status;
++      if (L.rd[L.lv])
++	{
++	  res_dec (w->word->word, &x, 1);
++	  L.s.val[L.lv] = x;
++	}
++      if (!res_body (&L))
++	{
++	  L.s = snap;
++	  L.last_status = last0;
++	  break;
++	}
++      L.lastword = w->word->word;
++      if (res_after (&L))
++	{
++	  w = w->next;
++	  break;
++	}
++    }
++  res_finish (&L, w == 0);
++  if (L.iters > 0)
++    *status = L.last_status;
++  return w;
++}
