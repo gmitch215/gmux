@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 14:10:00 +0000
+Subject: [PATCH] wasm: let fallocate keep-size reserve a ramfs file's pages
+
+A ramfs file takes its pages one write at a time, so a header written before
+the file grows sits in a page of its own, and a shared mapping of the whole
+file needs every page in one block. systemd-journald writes its header, maps
+it, grows the file and then maps the whole file from the same start.
+
+fallocate with FALLOC_FL_KEEP_SIZE on a file with no pages now allocates one
+block for the range and leaves the size where it was. The header write finds
+its page in the block, the later growth only moves the size, and the whole-file
+map starts where the header map did.
+---
+diff --git a/fs/ramfs/file-nommu.c b/fs/ramfs/file-nommu.c
+index ea1a26a..8225dfe 100644
+--- a/fs/ramfs/file-nommu.c
++++ b/fs/ramfs/file-nommu.c
+@@ -206,7 +206,9 @@ static int ramfs_nommu_setattr(struct mnt_idmap *idmap,
+ /*
+  * reserve a range: ramfs takes its pages on write, so this only grows the size
+  * (the pages of a file with none come with its first shared mapping) unless
+- * the call keeps the size
++ * the call keeps the size; a file with no pages that is told to keep its size
++ * gets one block for the range now, so a header written before the file grows
++ * does not split the file's pages from the rest
+  */
+ static long ramfs_nommu_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+ {
+@@ -228,6 +230,11 @@ static long ramfs_nommu_fallocate(struct file *file, int mode, loff_t offset, lo
+ 		ret = ramfs_nommu_resize(inode, end, inode->i_size);
+ 		if (!ret)
+ 			inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
++	} else if ((mode & FALLOC_FL_KEEP_SIZE) && end > 0 && mapping_empty(inode->i_mapping)) {
++		loff_t size = inode->i_size;
++
++		ret = ramfs_nommu_expand_for_mapping(inode, end);
++		i_size_write(inode, size);
+ 	}
+ 	inode_unlock(inode);
+ 	return ret;
+--
+2.43.0
