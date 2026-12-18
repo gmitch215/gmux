@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 14:00:00 +0000
+Subject: [PATCH] mm/nommu: let a process map a range it already maps
+
+The mm's tree holds one VMA per address, so a second mapping of a range the
+process already maps was stored over the first VMA there. Its region and file
+reference were never released, and the second munmap of the range failed with
+EINVAL ("munmap of memory not mmapped"). Any program that maps a range twice
+leaked a VMA this way.
+
+A mapping that lands on a range this mm already maps now joins the VMA that
+maps it. The VMA keeps the lengths of its mappings, each of which starts at
+the VMA's start, and munmap drops the one of the length it is given; the VMA
+goes with its last mapping. A mapping that reaches past the VMA's end grows
+the VMA when no other VMA is in the way and the file's region already covers
+the range, which is what a header map followed by a whole-file map needs
+(systemd-journald). Anything else that overlaps a VMA of the same mm (another
+start, different access) fails with EBUSY instead of corrupting the tree.
+A fork child's mirrored VMAs carry a copy of the lengths.
+---
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+index afe0a6f..a2d1f08 100644
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -705,6 +705,8 @@ typedef struct { unsigned long v; } freeptr_t;
+  * conditions.  These are held in a global tree and are pinned by the VMAs that
+  * map parts of them.
+  */
++struct vm_maps;
++
+ struct vm_region {
+ 	struct rb_node	vm_rb;		/* link in global region tree */
+ 	vm_flags_t	vm_flags;	/* VMA vm_flags */
+@@ -996,6 +998,7 @@ struct vm_area_struct {
+ #endif
+ #ifndef CONFIG_MMU
+ 	struct vm_region *vm_region;	/* NOMMU mapping region */
++	struct vm_maps *vm_maps;	/* NOMMU lengths of the mappings that share this VMA */
+ #endif
+ #ifdef CONFIG_NUMA
+ 	struct mempolicy *vm_policy;	/* NUMA policy for the VMA */
+diff --git a/mm/nommu.c b/mm/nommu.c
+index 205daeb..a3b0704 100644
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -673,6 +673,16 @@ static int delete_vma_from_mm(struct vm_area_struct *vma)
+ 	vma_iter_clear(&vmi);
+ 	return 0;
+ }
++/*
++ * the lengths of the mappings that one VMA stands for
++ * - the mm's tree holds one VMA per address, so a process that maps a range it already maps
++ *   shares its VMA; every such mapping starts at the VMA's start and is unmapped by its length
++ */
++struct vm_maps {
++	unsigned int n;
++	unsigned long len[];
++};
++
+ /*
+  * destroy a VMA record
+  */
+@@ -682,6 +692,7 @@ static void delete_vma(struct mm_struct *mm, struct vm_area_struct *vma)
+ 	if (vma->vm_file)
+ 		fput(vma->vm_file);
+ 	put_nommu_region(vma->vm_region);
++	kfree(vma->vm_maps);
+ 	vm_area_free(vma);
+ }
+ 
+@@ -1069,6 +1080,79 @@ enomem:
+ 	return -ENOMEM;
+ }
+ 
++/*
++ * a mapping over a range this mm already maps joins the mm's VMA there
++ * - the VMA must start where the new mapping does and give the same access; the new mapping may
++ *   reach past its end when no other VMA is in the way, and the VMA then grows to cover it
++ * - the VMA keeps its extent until its last mapping goes, whatever length that one has
++ */
++static int nommu_join_vma(struct vm_area_struct *vma, struct vm_region *region,
++			  vm_flags_t vm_flags, unsigned long start, unsigned long len)
++{
++	const vm_flags_t access = VM_READ | VM_WRITE | VM_EXEC | VM_SHARED | VM_MAYSHARE;
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long end = start + len;
++	unsigned int n = vma->vm_maps ? vma->vm_maps->n : 1;
++	bool grow = end > vma->vm_end;
++	struct vm_maps *maps;
++	VMA_ITERATOR(vmi, mm, start);
++
++	if (vma->vm_start != start || vma->vm_region != region ||
++	    ((vma->vm_flags ^ vm_flags) & access))
++		return -EBUSY;
++
++	if (grow) {
++		if (find_vma_intersection(mm, vma->vm_end, end))
++			return -EBUSY;
++		vma_iter_config(&vmi, start, end);
++		if (vma_iter_prealloc(&vmi, vma))
++			return -ENOMEM;
++	}
++
++	maps = kmalloc(struct_size(maps, len, n + 1), GFP_KERNEL);
++	if (!maps) {
++		if (grow)
++			vma_iter_free(&vmi);
++		return -ENOMEM;
++	}
++	if (vma->vm_maps)
++		memcpy(maps->len, vma->vm_maps->len, n * sizeof(*maps->len));
++	else
++		maps->len[0] = vma->vm_end - vma->vm_start;
++	maps->len[n] = len;
++	maps->n = n + 1;
++
++	if (grow) {
++		unsigned long old_end = vma->vm_end;
++#ifdef CONFIG_WASM
++		int ret;
++
++		wasm_owner_unmap(vma, start, old_end);
++		vma->vm_end = end;
++		ret = wasm_owner_map(vma);
++		if (ret) {
++			vma->vm_end = old_end;
++			wasm_owner_map(vma);
++			vma_iter_free(&vmi);
++			kfree(maps);
++			return ret;
++		}
++#else
++		vma->vm_end = end;
++#endif
++		vma_iter_store_overwrite(&vmi, vma);
++		wasm_gen_bump(&mm->wasm_gen);
++#ifdef CONFIG_WASM
++		if (mm->context.private_memory)
++			wasm_user_mapped(mm, vma->vm_start, vma->vm_end);
++#endif
++	}
++
++	kfree(vma->vm_maps);
++	vma->vm_maps = maps;
++	return 0;
++}
++
+ /*
+  * handle mapping creation for uClinux
+  */
+@@ -1144,6 +1228,7 @@ unsigned long do_mmap(struct file *file,
+ 	 */
+ 	if (is_nommu_shared_mapping(vm_flags)) {
+ 		struct vm_region *pregion;
++		struct vm_area_struct *ovma;
+ 		unsigned long pglen, rpglen, pgend, rpgend, start;
+ 
+ 		pglen = (len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+@@ -1181,10 +1266,25 @@ retry_share:
+ 			}
+ 
+ 			/* we've found a region we can share */
+-			pregion->vm_usage++;
+-			vma->vm_region = pregion;
+ 			start = pregion->vm_start;
+ 			start += (pgoff - pregion->vm_pgoff) << PAGE_SHIFT;
++
++			/* a range this mm maps already joins the VMA that maps it */
++			ovma = find_vma_intersection(current->mm, start, start + len);
++			if (ovma) {
++				ret = nommu_join_vma(ovma, pregion, vm_flags, start, len);
++				if (ret)
++					goto error_just_free;
++				fput(region->vm_file);
++				kmem_cache_free(vm_region_jar, region);
++				up_write(&nommu_region_sem);
++				fput(vma->vm_file);
++				vm_area_free(vma);
++				return start;
++			}
++
++			pregion->vm_usage++;
++			vma->vm_region = pregion;
+ 			vma->vm_start = start;
+ 			vma->vm_end = start + len;
+ 
+@@ -1241,15 +1341,15 @@ retry_share:
+ 					    (pregion->vm_flags & VM_MAPPED_COPY) ||
+ 					    pregion->vm_end >= addr + len)
+ 						goto sharing_violation;
+-					/* the mm's tree holds one VMA per address, so a second
+-					 * VMA over this mm's own mapping would replace it there */
+-					if (find_vma_intersection(current->mm, addr, addr + len)) {
+-						ret = -EBUSY;
+-						goto error_just_free;
+-					}
+ 					pregion->vm_end = pregion->vm_top = addr + len;
+ 					goto retry_share;
+ 				}
++				/* a mapping that starts inside a VMA of this mm would be
++				 * stored over it in the mm's tree */
++				if (find_vma_intersection(current->mm, addr, addr + len)) {
++					ret = -EBUSY;
++					goto error_just_free;
++				}
+ 				vma->vm_start = region->vm_start = addr;
+ 				vma->vm_end = region->vm_end = addr + len;
+ 			}
+@@ -1457,6 +1557,7 @@ static int split_vma(struct vma_iterator *vmi, struct vm_area_struct *vma,
+ 	new = vm_area_dup(vma);
+ 	if (!new)
+ 		goto err_vma_dup;
++	new->vm_maps = NULL;
+ 
+ 	/* most fields are the same, copy all, and then fixup */
+ 	*region = *vma->vm_region;
+@@ -1592,6 +1693,22 @@ int do_munmap(struct mm_struct *mm, unsigned long start, size_t len, struct list
+ 		return -EINVAL;
+ 	}
+ 
++	/* a VMA that several mappings share loses the one of this length */
++	if (vma->vm_file && vma->vm_maps && start == vma->vm_start && end <= vma->vm_end) {
++		struct vm_maps *maps = vma->vm_maps;
++		unsigned int i;
++
++		for (i = 0; i < maps->n; i++)
++			if (maps->len[i] == len)
++				break;
++		if (i == maps->n)
++			return -EINVAL;
++		maps->len[i] = maps->len[--maps->n];
++		if (maps->n)
++			return 0;
++		goto erase_whole_vma;
++	}
++
+ 	/* we're allowed to split an anonymous VMA but not a file-backed one */
+ 	if (vma->vm_file) {
+ 		do {
+@@ -2089,8 +2206,20 @@ static int wasm_mirror_mm(struct mm_struct *mm, struct mm_struct *oldmm)
+ 			break;
+ 		}
+ 		vm_flags_set(new, VM_MAYSHARE);
++		new->vm_maps = NULL;
++		if (vma->vm_maps) {
++			new->vm_maps = kmemdup(vma->vm_maps,
++					       struct_size(vma->vm_maps, len, vma->vm_maps->n),
++					       GFP_KERNEL);
++			if (!new->vm_maps) {
++				vm_area_free(new);
++				ret = -ENOMEM;
++				break;
++			}
++		}
+ 		vma_iter_config(&vmi, new->vm_start, new->vm_end);
+ 		if (vma_iter_prealloc(&vmi, new)) {
++			kfree(new->vm_maps);
+ 			vm_area_free(new);
+ 			ret = -ENOMEM;
+ 			break;
+--
+2.43.0
