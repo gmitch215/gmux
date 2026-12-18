@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 12:00:00 -0400
+Subject: [PATCH] timeout: give the re-executed copy its parent before the
+ duration
+
+Without an MMU, timeout starts its watcher by re-executing itself with
+"-p<parent>" in the place of the program: "timeout 2 -p64". The copy
+parses its options with a leading '+', which stops at the first
+non-option, here the duration, so it never reads -p. It takes "-p64" for
+the program to run, forks another watcher, and fails with "can't execute
+'-p64'". No process ever signals the command, and "timeout 1 sleep 5"
+returns after five seconds with status 0.
+
+The re-executed copy now gets an argument array of its own, with the
+options, then -p<parent>, then the duration, and a placeholder for the
+program, so the parent's arguments stay as they were and need no saving.
+---
+diff --git a/coreutils/timeout.c b/coreutils/timeout.c
+--- a/coreutils/timeout.c
++++ b/coreutils/timeout.c
+@@ -72,7 +72,7 @@
+ 	int kill_timeout;
+ 	pid_t pid;
+ #if !BB_MMU
+-	char *sv1, *sv2;
++	char *rexec_argv[9];
+ #endif
+ 	const char *opt_s = "TERM";
+ 	char *opt_k = NULL;
+@@ -109,20 +109,33 @@
+ 	if (parent) /* we were re-execed, already grandchild */
+ 		goto grandchild;
+
+-#if !BB_MMU
+-	sv1 = argv[optind];
+-	sv2 = argv[optind + 1];
+-#endif
+ 	pid = xvfork();
+ 	if (pid == 0) {
+ 		/* Child: spawn grandchild and exit */
+ 		parent = getppid();
+ #if !BB_MMU
+-		argv[optind] = xasprintf("-p%u", parent);
+-		argv[optind + 1] = NULL;
+-#endif
++		{
++			/* the re-exec'd copy parses "+s:k:p:" and stops at the first non-option,
++			 * so -p goes before the duration; the last word stands in for PROG */
++			char **a = rexec_argv;
++			*a++ = argv[0];
++			*a++ = (char *)"-s";
++			*a++ = (char *)opt_s;
++			if (opt_k) {
++				*a++ = (char *)"-k";
++				*a++ = opt_k;
++			}
++			*a++ = xasprintf("-p%u", parent);
++			*a++ = argv[optind - 1];
++			*a++ = (char *)"-";
++			*a = NULL;
++		}
+ 		/* NB: exits with nonzero on error: */
++		bb_daemonize_or_rexec(0, rexec_argv);
++#else
++		/* NB: exits with nonzero on error: */
+ 		bb_daemonize_or_rexec(0, argv);
++#endif
+ 		/* Here we are grandchild. Sleep, then kill grandparent */
+  grandchild:
+ 		if (timeout_wait(timeout, parent) == EXIT_SUCCESS)
+@@ -145,9 +158,5 @@
+ 		return EXIT_FAILURE;
+ 	/* Ok, exec a program as requested */
+ 	argv += optind;
+-#if !BB_MMU
+-	argv[0] = sv1;
+-	argv[1] = sv2;
+-#endif
+ 	BB_EXECVP_or_die(argv);
+ }
+--
+2.43.0
