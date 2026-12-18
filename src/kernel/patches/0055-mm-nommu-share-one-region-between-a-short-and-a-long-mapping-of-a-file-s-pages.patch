@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 12:00:00 +0000
+Subject: [PATCH] mm/nommu: share one region between a short and a long mapping of a file's pages
+
+The region tree holds one region per start address. A file that is already
+one contiguous block, mapped shared (or read-only private) once for its first
+page and then again for the whole file, is not a subset of the first region,
+so do_mmap asked the file for an address, got the block's start again and
+add_nommu_region() hit BUG(): any program that mapped a header and then the
+file crashed the machine. systemd-journald does exactly that.
+
+When the address a file returns is the start of a region of the same file and
+pgoff that stops short of the new mapping, that region now grows to cover it
+and the new mapping shares it, as a mapping that fits inside a region always
+did. A region at that address that cannot be grown (another file, a copied
+region, a different offset) makes the mmap fail with EINVAL instead of
+panicking.
+
+A process's own tree holds one VMA per address, and a second VMA stored over
+the first would replace it there and leak its region and file. So a process
+that maps the longer range over its own mapping gets EBUSY, and the region
+grows only for a mapping made by another process.
+
+A region can now reach past the mappings that use it, so ramfs's gather,
+which moves pages into a new block, checks the regions of the file for the
+range and no longer only the VMAs: pages that a region covers keep their
+place, and the later mmap that needs them moved fails with ENODEV as before.
+---
+diff --git a/fs/ramfs/file-nommu.c b/fs/ramfs/file-nommu.c
+--- a/fs/ramfs/file-nommu.c
++++ b/fs/ramfs/file-nommu.c
+@@ -285,14 +285,16 @@ out_free:
+ /*
+  * move the pages of a range into one contiguous block, keeping what the file
+  * holds there; the file's holes in the range become zero pages
+- * - a mapping that is live over the range points at the old pages and cannot
+- *   follow them, so such a range is left alone
++ * - a region that is live over the range points at the old pages and cannot
++ *   follow them, so such a range is left alone; a region can reach past the
++ *   mappings that use it, so the regions are checked and not only the VMAs
++ * - do_mmap calls this with nommu_region_sem held, which keeps the tree still
+  */
+ static int ramfs_nommu_gather(struct inode *inode, pgoff_t pgoff, unsigned long lpages)
+ {
+ 	struct address_space *mapping = inode->i_mapping;
+ 	gfp_t gfp = mapping_gfp_mask(mapping);
+-	struct vm_area_struct *vma;
++	struct rb_node *rb;
+ 	unsigned long xpages, loop;
+ 	struct page *pages;
+ 	unsigned int order;
+@@ -304,14 +306,21 @@ static int ramfs_nommu_gather(struct inode *inode, pgoff_t pgoff, unsigned long
+
+ 	inode_lock(inode);
+
+-	i_mmap_lock_read(mapping);
+-	mapping_rmap_tree_foreach(vma, mapping, pgoff, pgoff + lpages - 1) {
+-		if (vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_MAYOVERLAY)) {
++	for (rb = rb_first(&nommu_region_tree); rb; rb = rb_next(rb)) {
++		struct vm_region *region = rb_entry(rb, struct vm_region, vm_rb);
++		pgoff_t first = region->vm_pgoff;
++		pgoff_t last;
++
++		if (!region->vm_file || file_inode(region->vm_file) != inode ||
++		    !is_nommu_shared_mapping(region->vm_flags) ||
++		    (region->vm_flags & VM_MAPPED_COPY))
++			continue;
++		last = first + ((region->vm_end - region->vm_start + PAGE_SIZE - 1) >> PAGE_SHIFT);
++		if (first < pgoff + lpages && pgoff < last) {
+ 			ret = -ENOSYS;
+ 			break;
+ 		}
+ 	}
+-	i_mmap_unlock_read(mapping);
+ 	if (ret)
+ 		goto out;
+
+diff --git a/mm/nommu.c b/mm/nommu.c
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -515,6 +515,26 @@ static void delete_nommu_region(struct vm_region *region)
+ 	validate_nommu_regions();
+ }
+
++/*
++ * find the region that starts at an address
++ */
++static struct vm_region *find_nommu_region(unsigned long start)
++{
++	struct rb_node *p = nommu_region_tree.rb_node;
++
++	while (p) {
++		struct vm_region *pregion = rb_entry(p, struct vm_region, vm_rb);
++
++		if (start < pregion->vm_start)
++			p = p->rb_left;
++		else if (start > pregion->vm_start)
++			p = p->rb_right;
++		else
++			return pregion;
++	}
++	return NULL;
++}
++
+ /*
+  * free a contiguous series of pages
+  *
+@@ -1129,6 +1149,7 @@ unsigned long do_mmap(struct file *file,
+ 		pglen = (len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+ 		pgend = pgoff + pglen;
+
++retry_share:
+ 		for (rb = rb_first(&nommu_region_tree); rb; rb = rb_next(rb)) {
+ 			pregion = rb_entry(rb, struct vm_region, vm_rb);
+
+@@ -1208,6 +1229,27 @@ unsigned long do_mmap(struct file *file,
+
+ 				capabilities &= ~NOMMU_MAP_DIRECT;
+ 			} else {
++				/* the tree holds one region per start address: a region
++				 * that starts here and stops short of this mapping grows
++				 * to cover it, and the loop above then shares it */
++				pregion = find_nommu_region(addr);
++				if (pregion) {
++					if (!pregion->vm_file ||
++					    file_inode(pregion->vm_file) != file_inode(file) ||
++					    pregion->vm_pgoff != pgoff ||
++					    !is_nommu_shared_mapping(pregion->vm_flags) ||
++					    (pregion->vm_flags & VM_MAPPED_COPY) ||
++					    pregion->vm_end >= addr + len)
++						goto sharing_violation;
++					/* the mm's tree holds one VMA per address, so a second
++					 * VMA over this mm's own mapping would replace it there */
++					if (find_vma_intersection(current->mm, addr, addr + len)) {
++						ret = -EBUSY;
++						goto error_just_free;
++					}
++					pregion->vm_end = pregion->vm_top = addr + len;
++					goto retry_share;
++				}
+ 				vma->vm_start = region->vm_start = addr;
+ 				vma->vm_end = region->vm_end = addr + len;
+ 			}
+--
+2.43.0
+
