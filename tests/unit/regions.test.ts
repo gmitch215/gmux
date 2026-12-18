@@ -13,8 +13,8 @@ const build = (...args: string[]) =>
 	spawnSync('bash', ['scripts/build-regions.sh', ...args], { encoding: 'utf8' });
 
 describe('region pins', () => {
-	it('pin the four programs by sha256', () => {
-		expect(Object.keys(pins).sort()).toEqual(['bash', 'busybox-amd64', 'coreutils', 'sqlite3']);
+	it('pin the three programs by sha256', () => {
+		expect(Object.keys(pins).sort()).toEqual(['bash', 'busybox-amd64', 'sqlite3']);
 		for (const p of Object.values(pins)) expect(p.sha256).toMatch(/^[0-9a-f]{64}$/);
 	});
 

@@ -1,9 +1,3 @@
-/**
- * How often a request meets a machine that is not running: the share of requests that had to wait for
- * a restore, a bootstrap image or a boot. A request is counted once, by what the object had to do for
- * it, in the shape of the cold-encounter counters the sibling project keeps for its PHP runtime
- */
-
 /** one request's outcome, from the object's point of view */
 export type Encounter =
 	/** refused before the machine was woken: a body over the bound, an object still being placed */
