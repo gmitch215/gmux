@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 16:20:00 +0000
+Subject: [PATCH] wasm: build the pids and memory controllers of cgroup2
+
+Patch 0028 builds cgroup2 with no controller, so cgroup.controllers is empty.
+systemd reads pids.max and pids.current of a service's group for its Tasks
+line and logs "Failed to read pids.max" when the file is missing, and reads
+memory.current and memory.peak for the Memory line of systemctl status. Both
+controllers are built now; systemd enables them for a unit's group through
+cgroup.subtree_control as it does on any kernel that has them.
+---
+diff --git a/arch/wasm/configs/wasm32_nommu_defconfig b/arch/wasm/configs/wasm32_nommu_defconfig
+index 28c7c9a..c4d00d7 100644
+--- a/arch/wasm/configs/wasm32_nommu_defconfig
++++ b/arch/wasm/configs/wasm32_nommu_defconfig
+@@ -57,4 +57,6 @@ CONFIG_FUTEX=y
+ CONFIG_MULTIUSER=y
+ CONFIG_POSIX_TIMERS=y
+ CONFIG_CGROUPS=y
++CONFIG_CGROUP_PIDS=y
++CONFIG_MEMCG=y
+ CONFIG_MMAP_ALLOW_UNINITIALIZED=y
+--
+2.43.0
+
