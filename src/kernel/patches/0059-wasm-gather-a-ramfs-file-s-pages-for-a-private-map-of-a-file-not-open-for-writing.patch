@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Fri, 18 Dec 2026 15:50:00 +0000
+Subject: [PATCH] wasm: gather a ramfs file's pages for a private map of a file not open for writing
+
+A program's binary is mapped private, read-only and executable at exec, from a
+file whose pages the initramfs unpacker wrote one at a time. Only a shared
+mapping gathered a file's scattered pages into one block, so the private map
+found no run of adjacent pages, fell back to a copy of the whole file and held
+that copy for the life of the process. In a 75 MiB machine that is 6.9 MiB for
+PID 1's binary, 2.9 MiB for journald and an 8 MiB aligned block for every
+systemctl, which the machine stopped finding once journald held its own memory
+(exec failed with ENOMEM and "Unable to mmap process binary").
+
+A private map of a file that is not open for writing is now gathered like a
+shared one and overlaid on the pages. A private map that can write is still
+refused by the file's mmap and copied, as before.
+---
+diff --git a/fs/ramfs/file-nommu.c b/fs/ramfs/file-nommu.c
+index 8225dfe..7d5c5da 100644
+--- a/fs/ramfs/file-nommu.c
++++ b/fs/ramfs/file-nommu.c
+@@ -396,7 +396,9 @@ out:
+  *   - the pages to be mapped must exist
+  *   - the pages be physically contiguous in sequence
+  * - pages that exist but are not adjacent, or are missing, are gathered into
+- *   one block for a shared mapping
++ *   one block for a shared mapping, and for a private one of a file that is
++ *   not open for writing (such a mapping is overlaid on the pages unless it
++ *   can write, and a program's binary is mapped that way at exec)
+  */
+ static unsigned long ramfs_nommu_get_unmapped_area(struct file *file,
+ 					    unsigned long addr, unsigned long len,
+@@ -419,7 +421,7 @@ static unsigned long ramfs_nommu_get_unmapped_area(struct file *file,
+ 		return -ENOSYS;
+
+ 	ret = ramfs_nommu_find_run(inode, pgoff, lpages);
+-	if (ret != -ENOSYS || !(flags & MAP_SHARED))
++	if (ret != -ENOSYS || !((flags & MAP_SHARED) || !(file->f_mode & FMODE_WRITE)))
+ 		return ret;
+
+ 	ret = ramfs_nommu_gather(inode, pgoff, lpages);
+--
+2.43.0
