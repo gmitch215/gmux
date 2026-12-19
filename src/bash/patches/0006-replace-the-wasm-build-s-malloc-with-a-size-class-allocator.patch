@@ -1,0 +1,270 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -494,7 +494,7 @@
+ 	   trap.o input.o unwind_prot.o pathexp.o sig.o test.o version.o \
+ 	   alias.o $(ARRAY_O) arrayfunc.o assoc.o braces.o bracecomp.o bashhist.o \
+ 	   bashline.o $(SIGLIST_O) list.o stringlib.o locale.o findcmd.o redir.o \
+-	   pcomplete.o pcomplib.o syntax.o xmalloc.o $(SIGNAMES_O)
++	   pcomplete.o pcomplib.o syntax.o xmalloc.o fastalloc.o $(SIGNAMES_O)
+ 
+ # Where the source code of the shell builtins resides.
+ BUILTIN_SRCDIR=$(srcdir)/builtins
+--- /dev/null
++++ b/fastalloc.c
+@@ -0,0 +1,256 @@
++/* fastalloc.c -- a single-threaded size-class allocator for the wasm build.
++   Blocks up to 512 bytes come from per-class free lists carved out of 64 KiB
++   slabs; larger ones come from the libc allocator.  It defines malloc and the
++   functions that go with it, so libc's own callers use it too.  Every block
++   has an 8-byte header: a small block's holds its class, a large block's the
++   distance back to the libc block. */
++
++#if defined (__wasm__) || defined (FASTALLOC_TEST)
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <errno.h>
++
++#ifdef FASTALLOC_TEST
++extern void *fa_backing_malloc (size_t);
++extern void fa_backing_free (void *);
++#  define BACKING_MALLOC fa_backing_malloc
++#  define BACKING_FREE fa_backing_free
++#  define FA(name) fa_##name
++#else
++extern void *__libc_malloc (size_t);
++extern void __libc_free (void *);
++#  define BACKING_MALLOC __libc_malloc
++#  define BACKING_FREE __libc_free
++#  define FA(name) name
++#endif
++
++#ifndef FA_MUT
++#  define FA_MUT 0
++#endif
++
++#define NCLASS 32
++#define SMALL 512
++#define SLAB 65536
++#define LARGE 0x80000000u
++
++struct fa_hdr
++{
++  unsigned int tag;
++  unsigned int size;
++};
++
++static void *freelist[NCLASS];
++static char *bump;
++static size_t bump_left;
++
++static void *
++small_alloc (n)
++     size_t n;
++{
++  size_t c, stride;
++  void *p;
++  struct fa_hdr *h;
++
++  c = (n + 15) / 16;
++  p = freelist[c - 1];
++  if (p)
++    {
++      freelist[c - 1] = *(void **)p;
++      return p;
++    }
++  stride = c * 16 + sizeof (struct fa_hdr);
++  if (bump_left < stride)
++    {
++      char *slab = BACKING_MALLOC (SLAB);
++      if (slab == 0)
++	return 0;
++      bump = slab;
++      bump_left = SLAB;
++    }
++  h = (struct fa_hdr *)bump;
++  bump += stride;
++  bump_left -= stride;
++  h->tag = c - 1;
++  h->size = 0;
++  return h + 1;
++}
++
++static void *
++large_alloc (n, align)
++     size_t n, align;
++{
++  char *base, *user;
++  struct fa_hdr *h;
++
++  if (n > (size_t)INTPTR_MAX - align - 16)
++    {
++      errno = ENOMEM;
++      return 0;
++    }
++  base = BACKING_MALLOC (n + align + 16);
++  if (base == 0)
++    return 0;
++  user = (char *)(((uintptr_t)base + sizeof (struct fa_hdr) + align - 1) & ~(uintptr_t)(align - 1));
++  h = (struct fa_hdr *)user - 1;
++  h->tag = LARGE | (unsigned int)(user - base);
++  h->size = (unsigned int)n;
++  return user;
++}
++
++static size_t
++usable (p)
++     void *p;
++{
++  struct fa_hdr *h = (struct fa_hdr *)p - 1;
++
++  return (h->tag & LARGE) ? h->size : ((size_t)h->tag + 1) * 16;
++}
++
++static void *
++alloc (n)
++     size_t n;
++{
++  if (n == 0)
++    n = 1;
++  return (n <= SMALL) ? small_alloc (n) : large_alloc (n, 16);
++}
++
++static void
++release (p)
++     void *p;
++{
++  struct fa_hdr *h;
++
++  if (p == 0)
++    return;
++  h = (struct fa_hdr *)p - 1;
++  if (h->tag & LARGE)
++#if FA_MUT == 5
++    BACKING_FREE ((char *)p - 16);
++#else
++    BACKING_FREE ((char *)p - (h->tag & ~LARGE));
++#endif
++  else
++    {
++      size_t c = h->tag;
++#if FA_MUT == 3
++      c = (c + 1) % NCLASS;
++#endif
++      *(void **)p = freelist[c];
++      freelist[c] = p;
++    }
++}
++
++void *
++FA (malloc) (n)
++     size_t n;
++{
++  return alloc (n);
++}
++
++void
++FA (free) (p)
++     void *p;
++{
++  release (p);
++}
++
++void *
++FA (calloc) (a, b)
++     size_t a, b;
++{
++  void *p;
++
++  if (b && a > SIZE_MAX / b)
++    {
++      errno = ENOMEM;
++      return 0;
++    }
++  p = alloc (a * b);
++#if FA_MUT != 2
++  if (p)
++    memset (p, 0, a * b);
++#endif
++  return p;
++}
++
++void *
++FA (realloc) (p, n)
++     void *p;
++     size_t n;
++{
++  size_t old;
++  void *q;
++
++  if (p == 0)
++    return alloc (n);
++  if (n == 0)
++    n = 1;
++  old = usable (p);
++  if (n <= old)
++    return p;
++  q = alloc (n);
++  if (q == 0)
++    return 0;
++#if FA_MUT == 1
++  memcpy (q, p, old - 8);
++#else
++  memcpy (q, p, old);
++#endif
++  release (p);
++  return q;
++}
++
++void *
++FA (aligned_alloc) (align, n)
++     size_t align, n;
++{
++  if (align == 0 || (align & (align - 1)))
++    {
++      errno = EINVAL;
++      return 0;
++    }
++  if (n == 0)
++    n = 1;
++#if FA_MUT != 4
++  if (align <= 8)
++    return alloc (n);
++#else
++  return alloc (n);
++#endif
++  return large_alloc (n, align);
++}
++
++void *
++FA (memalign) (align, n)
++     size_t align, n;
++{
++  return FA (aligned_alloc) (align, n);
++}
++
++int
++FA (posix_memalign) (res, align, n)
++     void **res;
++     size_t align, n;
++{
++  void *p;
++
++  if (align < sizeof (void *) || (align & (align - 1)))
++    return EINVAL;
++  p = FA (aligned_alloc) (align, n);
++  if (p == 0)
++    return ENOMEM;
++  *res = p;
++  return 0;
++}
++
++size_t
++FA (malloc_usable_size) (p)
++     void *p;
++{
++  return p ? usable (p) : 0;
++}
++
++#endif /* __wasm__ || FASTALLOC_TEST */
