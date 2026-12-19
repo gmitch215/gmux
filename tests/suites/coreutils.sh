@@ -50,10 +50,22 @@ get cu.tar.gz "$out/cu.tar.gz"
 get bash "$out/bash"
 tar -xzf "$out/cu.tar.gz" -C "$out"
 
-# native: nothing but Alpine's BusyBox, bash and the tree, which lands in a capped tmpfs
-on_host "$dock --memory 2g --cpus 2 --read-only --tmpfs /cu:exec,size=64m --tmpfs /tmp:exec,size=1g \
-	-v \"$work/cu.tar.gz:/cu.tar.gz:ro\" -v \"$work/bash:/bin/bash:ro\" -v \"$work/test.sh:/test.sh:ro\" \
-	alpine:3.20 sh -c 'tar -xzf /cu.tar.gz -C / && sh /test.sh $*'" > "$out/native.txt"
+# native: nothing but Alpine's BusyBox, bash and the tree, which lands in a capped tmpfs; touch/not-owner
+# runs alone as uid 1001 (alpine's / is owned by 1000 on some docker hosts), as coreutils-gmux.ts runs it
+native() {
+	on_host "$dock $1 --memory 2g --cpus 2 --read-only --tmpfs /cu:exec,size=64m --tmpfs /tmp:exec,size=1g \
+		-v \"$work/cu.tar.gz:/cu.tar.gz:ro\" -v \"$work/bash:/bin/bash:ro\" -v \"$work/test.sh:/test.sh:ro\" \
+		alpine:3.20 sh -c 'tar -xzf /cu.tar.gz -C / && sh /test.sh $2'"
+}
+[ $# -gt 0 ] || set -- $(cat "$out/cu/tests.txt")
+rest=()
+own=()
+for t in "$@"; do
+	if [ "$t" = tests/touch/not-owner.sh ]; then own+=("$t"); else rest+=("$t"); fi
+done
+: > "$out/native.txt"
+[ ${#rest[@]} -eq 0 ] || native "" "${rest[*]}" >> "$out/native.txt"
+[ ${#own[@]} -eq 0 ] || native "--user 1001:1001" "${own[*]}" >> "$out/native.txt"
 
 # gmux
 if [ -n "${NODE:-}" ]; then

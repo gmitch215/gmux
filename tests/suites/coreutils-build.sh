@@ -24,8 +24,15 @@ strip coreutils-9.5/src/coreutils bash-5.2.37/bash
 mkdir -p cu/src cu/lib
 cd coreutils-9.5
 cp -R tests build-aux ../cu/
+# tests/init.sh sources init.cfg from the tree top, not from tests/
+cp init.cfg ../cu/
 cp lib/config.h ../cu/lib/
 cp src/coreutils ../cu/src/
+# getlimits is a noinst program that make check builds; the getlimits_ helper evals it
+make -s src/getlimits
+cp src/getlimits ../cu/src/
+# the tests that read these sources take them from the tree top
+cp src/stty.c src/remove.c src/tail.c ../cu/src/
 for f in src/*; do
 	[ -L "$f" ] && [ "$(readlink "$f")" = coreutils ] && echo "${f#src/}"
 done | sort > ../cu/links.txt

@@ -44,9 +44,37 @@ export function pairs(cu: string, bash: string, driver: string): string[] {
 	];
 }
 
+/** the test that skips for root and for the initramfs root's owner, so it runs alone as uid 1001 */
+export const NOT_OWNER = 'tests/touch/not-owner.sh';
+
 /** the command a machine runs for one batch, ending with a marker the runner waits for */
-export const command = (tests: string[], log = false) =>
-	`${log ? 'CU_LOG=1 ' : ''}sh ${DRIVER} ${tests.join(' ')} 2>&1; echo END-$((6*7))`;
+export const command = (tests: string[], log = false) => {
+	const own = tests.length === 1 && tests[0] === NOT_OWNER;
+	const setup = own ? 'chown 0:0 / && chmod 755 / && chown -R 1001:1001 /cu && ' : '';
+	const env = log ? 'CU_LOG=1 ' : '';
+	const as = own ? 'setuidgid 1001 ' : '';
+	return `${setup}${env}${as}sh ${DRIVER} ${tests.join(' ')} 2>&1; echo END-$((6*7))`;
+};
+
+/** the batches of `all`: runs of `size` tests, with NOT_OWNER alone in a batch of its own */
+export function batchesOf(all: string[], size: number): string[][] {
+	const out: string[][] = [];
+	let run: string[] = [];
+	for (const t of all) {
+		if (t === NOT_OWNER) {
+			out.push(run, [t]);
+			run = [];
+			continue;
+		}
+		run.push(t);
+		if (run.length === size) {
+			out.push(run);
+			run = [];
+		}
+	}
+	out.push(run);
+	return out.filter((b) => b.length);
+}
 
 /** the driver's lines in a machine's output, one per test that finished */
 export function results(output: string): Map<string, string> {
@@ -235,9 +263,9 @@ if (import.meta.main) {
 		await new Promise((r) => setTimeout(r, 5000));
 	}
 	let lost = 0;
-	for (let i = 0; i < all.length; i += size) {
+	for (const batch of batchesOf(all, size)) {
 		// a test that hangs ends its machine; the rest of its batch runs on a new one
-		for (let todo = all.slice(i, i + size); todo.length;) {
+		for (let todo = batch; todo.length;) {
 			let out: string | null = null;
 			let timedOut = false;
 			for (let attempt = 0; attempt < 3 && out === null; attempt++) {
