@@ -1,0 +1,60 @@
+--- a/variables.c
++++ b/variables.c
+@@ -4192,21 +4192,23 @@
+   return vlist;
+ }
+ 
++/* NPRIOR is how many entries of VLIST came from other tables: names are
++   unique within one table, so only those can be duplicates. */
+ static void
+-vlist_add (vlist, var, flags)
++vlist_add (vlist, var, nprior)
+      VARLIST *vlist;
+      SHELL_VAR *var;
+-     int flags;
++     int nprior;
+ {
+   register int i;
+ 
+-  for (i = 0; i < vlist->list_len; i++)
++  for (i = 0; i < nprior; i++)
+     if (STREQ (var->name, vlist->list[i]->name))
+       break;
+-  if (i < vlist->list_len)
++  if (i < nprior)
+     return;
+ 
+-  if (i >= vlist->list_size)
++  if (vlist->list_len >= vlist->list_size)
+     vlist = vlist_realloc (vlist, vlist->list_size + 16);
+ 
+   vlist->list[vlist->list_len++] = var;
+@@ -4276,12 +4278,18 @@
+ {
+   register int i;
+   register BUCKET_CONTENTS *tlist;
+-  int r;
++  int r, nprior;
+   SHELL_VAR *var;
+ 
+   if (var_hash_table == 0 || (HASH_ENTRIES (var_hash_table) == 0) || (vlist == 0 && func == 0))
+     return;
+ 
++  nprior = vlist ? vlist->list_len : 0;
++#if VL_MUT == 1
++  nprior = 0;
++#elif VL_MUT == 2
++  nprior /= 2;
++#endif
+   for (i = 0; i < var_hash_table->nbuckets; i++)
+     {
+       for (tlist = hash_items (i, var_hash_table); tlist; tlist = tlist->next)
+@@ -4290,7 +4298,7 @@
+ 
+ 	  r = func ? (*func) (var) : 1;
+ 	  if (r && vlist)
+-	    vlist_add (vlist, var, flags);
++	    vlist_add (vlist, var, nprior);
+ 	}
+     }
+ }
