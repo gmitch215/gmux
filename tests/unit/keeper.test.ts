@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { sqlite } from '../../experiments/write-back/scripts/sqlite.ts';
 import { hostRuntime } from '../../scripts/wasm/router-modules.ts';
 import { bootstrapOf, CHUNK, packImage, type BootstrapIndex } from '../../src/worker/bootstrap.ts';
-import { encodeSnapshot } from '../../src/worker/durable.ts';
+import { DurableStore, encodeSnapshot } from '../../src/worker/durable.ts';
 import {
 	checkpointCost,
 	DEFAULT_POLICY,
@@ -56,7 +56,14 @@ function toyKernel(asyncify = true): WebAssembly.Module {
 const KERNEL = toyKernel();
 
 /** a keeper over node:sqlite and a toy machine on a clock that moves only when the pump sleeps */
-function rig(options: { asyncify?: boolean; sql?: ReturnType<typeof sqlite> } = {}) {
+function rig(
+	options: {
+		asyncify?: boolean;
+		sql?: ReturnType<typeof sqlite>;
+		registry?: Map<string, WebAssembly.Module>;
+		sync?: () => Promise<void>;
+	} = {}
+) {
 	const clock = { ns: 0n, wall: 1_000_000 };
 	const sql = options.sql ?? sqlite();
 	const alarms: number[] = [];
@@ -67,13 +74,13 @@ function rig(options: { asyncify?: boolean; sql?: ReturnType<typeof sqlite> } = 
 			getAlarm: () => alarms.at(-1) ?? null,
 			setAlarm: (at) => void alarms.push(at)
 		},
-		sync: async () => {},
+		sync: options.sync ?? (async () => {}),
 		now: () => clock.wall,
 		options: () => ({
 			vmlinux: options.asyncify === false ? toyKernel(false) : KERNEL,
 			initrd: new Uint8Array(16),
 			cmdline: 'toy',
-			registry: new Map(),
+			registry: options.registry ?? new Map(),
 			maximumPages: 64,
 			sharedKernel: true,
 			asyncify: options.asyncify !== false,
@@ -726,5 +733,355 @@ describe('Keeper', () => {
 
 	it("models a checkpoint's cost from the bytes hashed and the pages written", () => {
 		expect(checkpointCost(1 << 20, 10)).toBe(50 + 2 + 2);
+	});
+
+	describe('fsync durability', () => {
+		/** tests/fixtures/toy-append.wat, asyncified at its syscalls */
+		function toyAppend(): WebAssembly.Module {
+			const module = binaryen.parseText(
+				readFileSync(new URL('../fixtures/toy-append.wat', import.meta.url), 'utf8')
+			);
+			module.setFeatures(
+				binaryen.Features.Atomics |
+					binaryen.Features.MutableGlobals |
+					binaryen.Features.MultiMemory
+			);
+			binaryen.setPassArgument('asyncify-imports', 'env.__wasm_syscall_*');
+			module.runPasses(['asyncify']);
+			const bytes = module.emitBinary();
+			module.dispose();
+			return new WebAssembly.Module(bytes);
+		}
+
+		const word = (m: Machine, at: number) => new DataView(m.memory.buffer).getUint32(at, true);
+
+		/**
+		 * the log program appends a line and fsyncs for each typed byte, with a checkpoint after the second
+		 * line (taken by hand under `file`, by the barrier otherwise), four more synced lines, the keeper
+		 * dropped as a replaced object is, a new one restoring, and one more line; the log as the file
+		 * holds it
+		 */
+		async function appended(sync: Policy['sync']) {
+			const r = rig({ registry: new Map([['A', toyAppend()]]) });
+			const policy = { sync };
+			let keeper = new Keeper(r.host, { minMs: 1 }, policy);
+			const pump = async (until: () => boolean) => {
+				for (let i = 0; i < 200 && !until(); i++) {
+					const stop = keeper.turn(5000);
+					await r.run(keeper.machine!, () => stop() || until());
+					if (until()) break;
+					await keeper.ran(10);
+				}
+				expect(until()).toBe(true);
+			};
+			const opened = await keeper.open();
+			new DataView(opened.machine.memory.buffer).setUint32(0x874, 1, true);
+			await pump(() => r.output().includes('parent ok'));
+			const line = async (n: number) => {
+				keeper.machine!.type(n === 0 ? 'a' : 'r');
+				await pump(() => word(keeper.machine!, 0x1d004) >= n + 1);
+			};
+			await line(0);
+			await line(1);
+			if (sync === 'file') await keeper.checkpoint();
+			for (let n = 2; n < 6; n++) await line(n);
+			keeper = new Keeper(r.host, { minMs: 1 }, policy);
+			expect((await keeper.open()).from).toBe('restored');
+			// a barrier's checkpoint holds the fifth line's task waiting: it finishes that line first
+			await pump(() => word(keeper.machine!, 0x1d004) >= (sync === 'file' ? 2 : 6));
+			const next = word(keeper.machine!, 0x1d004);
+			keeper.machine!.type('r');
+			await pump(() => word(keeper.machine!, 0x1d004) >= next + 1);
+			const m = keeper.machine!;
+			const text = new TextDecoder().decode(
+				new Uint8Array(m.memory.buffer, 0x2800, word(m, 0x840))
+			);
+			return { lines: text.split('\n').filter(Boolean), counts: keeper.counts };
+		}
+
+		const lines = (n: number) =>
+			Array.from({ length: n }, (_, i) => `L${String(i).padStart(4, '0')}`);
+
+		it('repeats a line after a restore when the file was synced past the checkpoint', async () => {
+			const { lines: log } = await appended('file');
+			// L0002 to L0005 were in the file and not in the checkpoint's program: it numbers them again
+			expect(log).toEqual([...lines(6), 'L0002']);
+		});
+
+		it.each(['quantum', 'fsync', 'pass'] as const)(
+			'repeats no line when an fsync waits for a checkpoint (%s)',
+			async (sync) => {
+				const { lines: log } = await appended(sync);
+				expect(log).toEqual(lines(7));
+			}
+		);
+
+		it('wakes a task parked at the barrier with its fsync answered, after a restore', async () => {
+			const r = rig({ registry: new Map([['A', toyAppend()]]) });
+			const keeper = new Keeper(r.host, { minMs: 1 }, { sync: 'fsync' });
+			const { machine } = await keeper.open();
+			new DataView(machine.memory.buffer).setUint32(0x874, 1, true);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('a');
+			const stop = keeper.turn(5000);
+			await r.run(machine, () => stop());
+			// the task is parked at the barrier, its line already in the machine's file
+			expect(machine.barrierWaiting).toBe(1);
+			expect(word(machine, 0x1d004)).toBe(0);
+			expect(await keeper.ran(1)).not.toBeNull();
+			expect(keeper.counts).toMatchObject({ checkpoints: 1, refused: 0 });
+			const resumed = keeper.machine!;
+			await r.run(resumed, () => word(resumed, 0x1d004) >= 1);
+			expect(keeper.counts.fsyncs).toBe(1);
+			expect(keeper.waits).toHaveLength(1);
+			// a second keeper restores the same checkpoint: the task came back to the same answer
+			const second = new Keeper(r.host, { minMs: 1 }, { sync: 'fsync' });
+			const restored = (await second.open()).machine;
+			await r.run(restored, () => word(restored, 0x1d004) >= 1);
+			expect(second.counts.fsyncs).toBe(1);
+			expect(word(restored, 0x840)).toBe(6);
+		});
+
+		it('sleeps a task at the barrier in the kernel, and a restore finishes its sleep', async () => {
+			const r = rig({ registry: new Map([['A', toyAppend()]]) });
+			const keeper = new Keeper(r.host, { minMs: 1 }, { sync: 'fsync' });
+			const { machine } = await keeper.open();
+			const view = new DataView(machine.memory.buffer);
+			view.setUint32(0x874, 1, true);
+			view.setUint32(0x878, 1, true);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('a');
+			const stop = keeper.turn(5000);
+			await r.run(machine, () => stop());
+			const waiter = [...machine['runners'].values()].find((x) => x.barrier)!;
+			// parked in the kernel, not in user mode: a task queued behind it can run
+			expect(waiter.where).toBe('kernel');
+			expect(machine['barrierNoSleep']).toBe(false);
+			expect(await keeper.ran(1)).not.toBeNull();
+			expect(keeper.counts).toMatchObject({ checkpoints: 1, refused: 0 });
+			const resumed = keeper.machine!;
+			await r.run(resumed, () => word(resumed, 0x1d004) >= 1);
+			expect(keeper.counts.fsyncs).toBe(1);
+			const second = new Keeper(r.host, { minMs: 1 }, { sync: 'fsync' });
+			const restored = (await second.open()).machine;
+			await r.run(restored, () => word(restored, 0x1d004) >= 1);
+			expect(second.counts.fsyncs).toBe(1);
+			expect(word(restored, 0x840)).toBe(6);
+		});
+
+		it('parks a task at the barrier in user mode when the kernel will not sleep it', async () => {
+			const r = rig({ registry: new Map([['A', toyAppend()]]) });
+			const keeper = new Keeper(r.host, { minMs: 1 }, { sync: 'fsync' });
+			const { machine } = await keeper.open();
+			new DataView(machine.memory.buffer).setUint32(0x874, 1, true);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('a');
+			const stop = keeper.turn(5000);
+			await r.run(machine, () => stop());
+			const waiter = [...machine['runners'].values()].find((x) => x.barrier)!;
+			expect(waiter.where).toBe('user');
+			expect(machine['barrierNoSleep']).toBe(true);
+		});
+
+		it('stops one turn early for a barrier when no task is inside the hook, and holds the rest', async () => {
+			const r = rig({ registry: new Map([['A', toyAppend()]]) });
+			const keeper = new Keeper(r.host, { minMs: 1 }, { sync: 'fsync' });
+			const { machine } = await keeper.open();
+			new DataView(machine.memory.buffer).setUint32(0x874, 1, true);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('a');
+			const stop = keeper.turn(5000);
+			await r.run(machine, () => stop());
+			const runner = [...machine['runners'].values()].find((x) => x.barrier)!;
+			runner.syncing = true;
+			expect(machine.barrierReady()).toBe(false);
+			runner.syncing = false;
+			expect(machine.barrierReady()).toBe(true);
+			// the turn stopped once for it; no turn stops early again until a checkpoint was tried
+			expect(keeper.turn(5000)()).toBe(false);
+			expect(await keeper.ran(1)).not.toBeNull();
+			expect(keeper.turn(5000)()).toBe(false);
+		});
+
+		it('writes no file rows for a barrier: the checkpoint carries the file', async () => {
+			const r = rig({ registry: new Map([['A', toyAppend()]]) });
+			const keeper = new Keeper(r.host, { minMs: 1 }, { sync: 'pass' });
+			const { machine } = await keeper.open();
+			new DataView(machine.memory.buffer).setUint32(0x874, 1, true);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('a');
+			const stop = keeper.turn(5000);
+			await r.run(machine, () => stop());
+			await keeper.ran(1);
+			expect(r.sql.exec('SELECT COUNT(*) AS n FROM gmux_file').toArray()[0]!.n).toBe(0);
+		});
+	});
+
+	describe('group commit', () => {
+		/** a `sync()` the test settles by hand, and the order things happened in */
+		function gated() {
+			const order: string[] = [];
+			const gates: { resolve: () => void; reject: (e: Error) => void }[] = [];
+			const sync = () => {
+				const k = gates.length;
+				order.push(`sync${k}`);
+				return new Promise<void>((resolve, reject) => {
+					gates.push({
+						resolve: () => {
+							order.push(`done${k}`);
+							resolve();
+						},
+						reject: (e) => {
+							order.push(`done${k}`);
+							reject(e);
+						}
+					});
+				});
+			};
+			return { order, gates, sync };
+		}
+
+		const file = (path: string, text: string) => ({
+			path,
+			mode: 0o644,
+			bytes: new TextEncoder().encode(text)
+		});
+		const settle = () => new Promise((r) => setTimeout(r, 0));
+
+		/** a keeper whose `fileSync` is the call under test, and its rows as they are written */
+		function commitRig() {
+			const g = gated();
+			const r = rig({ sync: g.sync });
+			const keeper = new Keeper(r.host);
+			const write = keeper.store.writeFile.bind(keeper.store);
+			keeper.store.writeFile = (f) => {
+				g.order.push(`row:${f.path}`);
+				return write(f);
+			};
+			const fsync = (f: ReturnType<typeof file>) => {
+				const i = (fsync.n = (fsync.n ?? 0) + 1);
+				g.order.push(`call${i}:${f.path}`);
+				return keeper['options']().fileSync!(f).then(
+					() => void g.order.push(`resolved${i}`)
+				);
+			};
+			fsync.n = 0;
+			return { ...g, keeper, fsync, sql: r.sql };
+		}
+
+		it('costs two sync calls for any number of concurrent fsyncs, and one row per distinct path', async () => {
+			const c = commitRig();
+			const all = ['/a', '/b', '/c', '/d', '/e'].map((p) => c.fsync(file(p, p)));
+			expect(c.gates).toHaveLength(1);
+			c.gates[0]!.resolve();
+			await settle();
+			expect(c.gates).toHaveLength(2);
+			c.gates[1]!.resolve();
+			await Promise.all(all);
+			expect(c.keeper.counts).toMatchObject({ fsyncs: 5, commits: 2 });
+			expect(c.order.filter((e) => e.startsWith('row:'))).toHaveLength(5);
+		});
+
+		it('writes a path fsynced twice in the window once, with the later bytes', async () => {
+			const c = commitRig();
+			const all = [
+				c.fsync(file('/a', 'first')),
+				c.fsync(file('/log', 'one')),
+				c.fsync(file('/log', 'one two'))
+			];
+			c.gates[0]!.resolve();
+			await settle();
+			c.gates[1]!.resolve();
+			await Promise.all(all);
+			expect(c.order.filter((e) => e === 'row:/log')).toHaveLength(1);
+			const row = c.sql.exec("SELECT data FROM gmux_file WHERE path = '/log'").toArray()[0]!;
+			expect(new TextDecoder().decode(row.data as Uint8Array)).toBe('one two');
+		});
+
+		/** every fsync answered after a `sync()` that began after its row, which this reads off the order */
+		function violations(order: string[]) {
+			const bad: string[] = [];
+			const calls = order.filter((e) => /^call\d+:/.test(e));
+			for (const call of calls) {
+				const [, i, path] = /^call(\d+):(.*)$/.exec(call)!;
+				const row = order.findIndex(
+					(e, at) => e === `row:${path}` && at > order.indexOf(call)
+				);
+				const started = order.findIndex((e, at) => at > row && /^sync\d+$/.test(e));
+				const ended =
+					started < 0 ? -1 : order.indexOf(`done${order[started]!.slice(4)}`, started);
+				const resolved = order.indexOf(`resolved${i}`);
+				if (row < 0 || started < 0 || ended < 0 || resolved < ended)
+					bad.push(`fsync ${i} of ${path}`);
+			}
+			return bad;
+		}
+
+		it('answers an fsync only after a sync that began after its row (and the mutants do not)', async () => {
+			const c = commitRig();
+			const all = ['/a', '/b', '/c'].map((p) => c.fsync(file(p, p)));
+			c.gates[0]!.resolve();
+			await settle();
+			c.gates[1]!.resolve();
+			await Promise.all(all);
+			expect(violations(c.order)).toEqual([]);
+
+			// mutant: an fsync answers before its sync() finishes
+			const early = gated();
+			const store = new DurableStore(sqlite());
+			const answerEarly = (f: ReturnType<typeof file>, i: number) => {
+				early.order.push(`call${i}:${f.path}`, `row:${f.path}`);
+				store.writeFile(f);
+				void early.sync();
+				early.order.push(`resolved${i}`);
+			};
+			answerEarly(file('/a', 'a'), 1);
+			expect(violations(early.order)).toEqual(['fsync 1 of /a']);
+
+			// mutant: an fsync rides a sync() that began before its row
+			const ride = gated();
+			let flight: Promise<void> | null = null;
+			const rideAlong = (f: ReturnType<typeof file>, i: number) => {
+				ride.order.push(`call${i}:${f.path}`, `row:${f.path}`);
+				store.writeFile(f);
+				flight ??= ride.sync();
+				return flight.then(() => void ride.order.push(`resolved${i}`));
+			};
+			const riders = [rideAlong(file('/a', 'a'), 1), rideAlong(file('/b', 'b'), 2)];
+			ride.gates[0]!.resolve();
+			await Promise.all(riders);
+			expect(violations(ride.order)).toEqual(['fsync 2 of /b']);
+		});
+
+		it('fails every fsync that rode a failing sync, and the next window is unaffected', async () => {
+			const c = commitRig();
+			const first = c.fsync(file('/a', 'a'));
+			const riders = [c.fsync(file('/b', 'b')), c.fsync(file('/c', 'c'))];
+			const settled = Promise.allSettled([first, ...riders]);
+			c.gates[0]!.reject(new Error('disk'));
+			await settle();
+			c.gates[1]!.reject(new Error('disk again'));
+			const results = await settled;
+			expect(results.map((x) => x.status)).toEqual(['rejected', 'rejected', 'rejected']);
+			const after = c.fsync(file('/d', 'd'));
+			expect(c.gates).toHaveLength(3);
+			c.gates[2]!.resolve();
+			await after;
+		});
+
+		it('takes removal records through the same commit', async () => {
+			const c = commitRig();
+			const all = [
+				c.fsync(file('/a', 'a')),
+				c.fsync({ path: '/gone', mode: 0, bytes: new Uint8Array(0), removed: true })
+			];
+			c.gates[0]!.resolve();
+			await settle();
+			c.gates[1]!.resolve();
+			await Promise.all(all);
+			expect(c.keeper.counts.commits).toBe(2);
+			const row = c.sql.exec("SELECT mode FROM gmux_file WHERE path = '/gone'").toArray()[0]!;
+			expect(row.mode).toBe(-1);
+		});
 	});
 });

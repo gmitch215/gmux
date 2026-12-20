@@ -60,6 +60,7 @@
 	(data (i32.const 0x748) "Z")
 	(data (i32.const 0x768) "T")
 	(data (i32.const 0x770) "K")
+	(data (i32.const 0x778) "A")
 	;; /proc/self/maps: the toy file shared at 0xa0000
 	(data (i32.const 0x880) "000a0000-000a1000 rw-s 00000000 00:01 7 /toy/file\n")
 	;; getdents64 of /: ".", ".." and the regular file "file"
@@ -181,6 +182,9 @@
 					;; "b" runs program "K", whose frame leaves its stack segment
 					(if (i32.eq (i32.load8_u (i32.const 0x600)) (i32.const 98))
 						(then (drop (call $create (i32.const 1) (i32.const 3) (i32.const 0x490) (i32.const 0x770) (i32.const 0x774) (i32.const 0x10000) (i32.const 0)))))
+					;; "a" runs program "A", which appends a line and fsyncs for each "r"
+					(if (i32.eq (i32.load8_u (i32.const 0x600)) (i32.const 97))
+						(then (drop (call $create (i32.const 1) (i32.const 3) (i32.const 0x490) (i32.const 0x778) (i32.const 0x77c) (i32.const 0x10000) (i32.const 0)))))
 					;; "t" runs program "T", which statxes one path over and over
 					(if (i32.eq (i32.load8_u (i32.const 0x600)) (i32.const 116))
 						(then (drop (call $create (i32.const 1) (i32.const 3) (i32.const 0x490) (i32.const 0x768) (i32.const 0x76c) (i32.const 0x10000) (i32.const 0)))))
@@ -251,6 +255,9 @@
 	(func (export "wasm_syscall_4") (param $sp i32) (param $tp i32) (param $nr i32)
 		(param $a i32) (param $b i32) (param $c i32) (param $d i32) (result i32)
 		(if (i32.eq (local.get $nr) (i32.const 135)) (then (i32.store (i32.const 0x804) (i32.load (local.get $b)))))
+		;; clock_nanosleep_time64 (407) sleeps in the kernel for a turn when 0x878 is set, as a timed wait does
+		(if (i32.and (i32.eq (local.get $nr) (i32.const 407)) (i32.ne (i32.load (i32.const 0x878)) (i32.const 0)))
+			(then (call $relax)))
 		(if (i32.eq (local.get $nr) (i32.const 78))
 			(then
 				(if (i32.eq (i32.load8_u (i32.add (local.get $b) (i32.const 14))) (i32.const 0x34))
@@ -260,6 +267,9 @@
 		(if (i32.eq (local.get $nr) (i32.const 56))
 			(then
 				(i32.store (i32.const 0x834) (local.get $c))
+				;; with 0x874 set the toy file is a log at 0x2800: O_TRUNC empties it
+				(if (i32.and (i32.ne (i32.load (i32.const 0x874)) (i32.const 0)) (i32.ne (i32.and (local.get $c) (i32.const 0x200)) (i32.const 0)))
+					(then (i32.store (i32.const 0x840) (i32.const 0))))
 				(i32.store (i32.const 0x844)
 					(select
 						(i32.const 2)
@@ -363,7 +373,9 @@
 				(i32.store16 (i32.add (local.get $e) (i32.const 28))
 					(select (i32.const 0x41ed) (i32.const 0x81a4)
 						(i32.or (i32.eq (local.get $len) (i32.const 1)) (i32.eq (local.get $len) (i32.const 4)))))
-				(i64.store (i32.add (local.get $e) (i32.const 40)) (i64.extend_i32_u (i32.load (i32.const 0x864))))
+				(i64.store (i32.add (local.get $e) (i32.const 40))
+					(i64.extend_i32_u
+						(select (i32.load (i32.const 0x840)) (i32.load (i32.const 0x864)) (i32.load (i32.const 0x874)))))
 				(i64.store (i32.add (local.get $e) (i32.const 144)) (i64.const 0))
 				(return (i32.const 0))))
 		(if (i32.ne (local.get $nr) (i32.const 220)) (then (return (i32.const -38))))
@@ -387,6 +399,10 @@
 					(then
 						(memory.copy (local.get $b) (i32.const 0x880) (i32.const 50))
 						(return (i32.const 50))))
+				(if (i32.load (i32.const 0x874))
+					(then
+						(memory.copy (local.get $b) (i32.const 0x2800) (i32.load (i32.const 0x840)))
+						(return (i32.load (i32.const 0x840)))))
 				(memory.copy (local.get $b) (i32.const 0x760) (i32.const 5))
 				(return (i32.const 5))))
 		;; getdents64 (61) lists / once per open; msync (227) succeeds

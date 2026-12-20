@@ -17,6 +17,8 @@ export interface ServeMachine {
 	ingress(port: number, borrows?: boolean): IngressStream;
 	netPoll(): void;
 	readonly netActivity: number;
+	/** tasks waiting at an fsync barrier for the keeper's checkpoint */
+	readonly barrierWaiting?: number;
 	/** the streams a checkpoint saved parked, handed back by the machine restored from it */
 	readonly restoredStreams: readonly IngressStream[];
 }
@@ -113,6 +115,11 @@ export class Server {
 					// a read that resolved on queued bytes has nothing new to wait for
 					return settled || machine.netActivity !== seen;
 				});
+			// a task waiting at an fsync barrier holds its request until the keeper checkpoints
+			if ((machine.barrierWaiting ?? 0) > 0 && !this.host.pumping()) {
+				await this.host.rest();
+				this.adopt(this.host.current());
+			}
 			if (machine.netActivity !== seen) quiet = Date.now();
 			else if (!settled && Date.now() - quiet > this.limits.timeoutMs)
 				throw new GatewayTimeout('the machine did not answer in time');

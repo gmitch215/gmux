@@ -98,6 +98,7 @@ function rig(
 		pumping: false,
 		opens: 0,
 		rests: 0,
+		waiting: 0,
 		pumps: 0,
 		waits: 0,
 		stall: false,
@@ -117,6 +118,9 @@ function rig(
 		get netActivity() {
 			return state.activity;
 		},
+		get barrierWaiting() {
+			return state.waiting;
+		},
 		restoredStreams: []
 	};
 	const host: ServeHost = {
@@ -129,7 +133,10 @@ function rig(
 			const until = Date.now() + Math.min(budgetMs, 5);
 			while (Date.now() < until && !wake()) await sleep(1);
 		},
-		rest: async () => void state.rests++,
+		rest: async () => {
+			state.rests++;
+			state.waiting = 0;
+		},
 		wait: (ms) => (state.waits++, state.stall ? new Promise<void>(() => {}) : sleep(ms)),
 		fixedLength: (length) => (fixed.push(length), new TransformStream())
 	};
@@ -307,6 +314,22 @@ describe('Server.serve', () => {
 		const res = await get(server);
 		expect(res.status).toBe(504);
 		expect(await res.text()).toBe('gateway timeout');
+	});
+
+	it('asks the keeper to checkpoint for a task waiting at an fsync barrier', async () => {
+		const held: { state?: ReturnType<typeof rig>['state'] } = {};
+		const { server, state } = rig((s) => {
+			const timer = setInterval(() => {
+				if (!held.state!.rests) return;
+				clearInterval(timer);
+				s.send(reply('synced'));
+			}, 2);
+		});
+		held.state = state;
+		state.waiting = 1;
+		const res = await get(server);
+		expect(res.status).toBe(200);
+		expect(await res.text()).toBe('synced');
 	});
 
 	it('does not time out a machine that is busy, only one that goes quiet', async () => {

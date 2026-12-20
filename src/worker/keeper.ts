@@ -1,5 +1,5 @@
 import { decodeSnapshot, DurableStore, encodeSnapshot, type Sql, type Written } from './durable.ts';
-import { Machine, type MachineOptions, type Snapshot } from './machine/machine.ts';
+import { Machine, type MachineOptions, type Snapshot, type SyncedFile } from './machine/machine.ts';
 import { Alarm, Cadence, type AlarmStorage, type IntervalOptions } from './schedule.ts';
 import { arrive, begin, machineWake, type Decision, type History } from './thermal.ts';
 
@@ -94,6 +94,12 @@ export interface Policy {
 	rearmBusy: boolean;
 	/** keeps the quiet period in `gmux_meta`, so an object that lost its instance does not restart it */
 	persistQuiet: boolean;
+	/**
+	 * what an fsync waits for: `file` its file's rows (group committed), a checkpoint at or after it
+	 * otherwise. The checkpoint comes at the end of the quantum (`quantum`), as soon as every task is
+	 * out of the hook (`fsync`), or once every task that was ready has had a turn (`pass`)
+	 */
+	sync: 'file' | 'quantum' | 'fsync' | 'pass';
 }
 
 export const DEFAULT_POLICY: Policy = {
@@ -103,7 +109,8 @@ export const DEFAULT_POLICY: Policy = {
 	floorMs: 900_000,
 	saveWake: true,
 	rearmBusy: true,
-	persistQuiet: true
+	persistQuiet: true,
+	sync: 'file'
 };
 
 /** one pump's steps, and what stopped it */
@@ -128,8 +135,13 @@ export class Keeper {
 	machine: Machine | null = null;
 	readonly store: DurableStore;
 	readonly alarm: Alarm;
-	/** checkpoints taken, restores from storage, bootstrap images restored, checkpoints refused */
-	counts = { checkpoints: 0, restores: 0, bootstraps: 0, refused: 0 };
+	/**
+	 * checkpoints taken, restores from storage, bootstrap images restored, checkpoints refused, fsyncs
+	 * answered, and the `sync()` rounds they cost
+	 */
+	counts = { checkpoints: 0, restores: 0, bootstraps: 0, refused: 0, fsyncs: 0, commits: 0 };
+	/** ms of machine time each barrier waited, as the rebuilt machine released it; the last 4096 */
+	waits: number[] = [];
 	/** what the last checkpoint wrote, and why the last refused one was refused */
 	last: { written: Written | null; refused: string | null } = { written: null, refused: null };
 	/** how long an unattended idle machine is left before its next wake, ms */
@@ -271,15 +283,59 @@ export class Keeper {
 			...(this.host.trace
 				? { phase: (name: string, entering: boolean) => this.mark(name, entering) }
 				: {}),
-			fileSync: async (file) => {
+			fileSync: (file) => this.commit(file),
+			barrier: this.policy.sync !== 'file',
+			barrierReleased: (ms) => {
 				this.activity();
-				this.mark('fileSync', true);
-				this.store.writeFile(file);
-				await this.host.sync();
-				this.mark('fileSync', false);
+				this.counts.fsyncs++;
+				if (this.waits.push(ms) > 4096) this.waits.shift();
 			},
 			...extra
 		};
+	}
+
+	/** the rows being committed, the one waiting for them, and the `sync()` in flight */
+	private waiting: { files: Map<string, SyncedFile>; done: Promise<void> } | null = null;
+	private flight: Promise<void> | null = null;
+
+	/**
+	 * an fsync's file, made durable by a group commit: with no `sync()` in flight its row is written and
+	 * one starts; one that arrives during it waits, with every other that does, for the next, whose rows
+	 * are written when it starts (a path fsynced twice in the window is written once, with the latest
+	 * bytes). Each answers only after a `sync()` that began after its row was written, and a failed
+	 * `sync()` fails every fsync that rode it
+	 */
+	private commit(file: SyncedFile): Promise<void> {
+		this.activity();
+		this.counts.fsyncs++;
+		if (this.waiting) {
+			this.waiting.files.set(file.path, file);
+			return this.waiting.done;
+		}
+		const files = new Map([[file.path, file]]);
+		if (!this.flight) return this.flush(files);
+		const done = this.flight
+			.catch(() => {})
+			.then(() => {
+				this.waiting = null;
+				return this.flush(files);
+			});
+		this.waiting = { files, done };
+		return done;
+	}
+
+	private flush(files: Map<string, SyncedFile>): Promise<void> {
+		this.mark('fileSync', true);
+		for (const file of files.values()) this.store.writeFile(file);
+		this.counts.commits++;
+		const sync = this.host.sync();
+		this.flight = sync;
+		const clear = () => {
+			if (this.flight === sync) this.flight = null;
+			this.mark('fileSync', false);
+		};
+		sync.then(clear, clear);
+		return sync;
 	}
 
 	private saveCadence() {
@@ -387,13 +443,27 @@ export class Keeper {
 		const turn: Turn = { start, steps: 0, stopped: null };
 		this.lastTurn = turn;
 		const stepCap = this.stepCap;
+		const early = this.policy.sync === 'fsync' || this.policy.sync === 'pass';
 		return () => {
 			if (++turn.steps > stepCap) turn.stopped = 'steps';
 			// a deployed clock stands still while code runs, so an unattended turn's waits count too
 			else if (Math.max(this.now() - start, this.waitedMs) > budgetMs) turn.stopped = 'wall';
+			if (
+				early &&
+				!this.barrierHold &&
+				turn.stopped === null &&
+				this.machine?.barrierReady(this.policy.sync === 'pass')
+			) {
+				// one early stop a turn, and none again until `ran` has tried the checkpoint
+				this.barrierHold = true;
+				return true;
+			}
 			return turn.stopped !== null || this.idled;
 		};
 	}
+
+	/** a turn stopped early for a barrier and `ran` has not tried the checkpoint yet, or it refused */
+	private barrierHold = false;
 
 	private unattended = false;
 	private idled = false;
@@ -445,10 +515,14 @@ export class Keeper {
 		// a turn stopped by its budget had work left: the machine is busy, not quiet
 		if (turn?.stopped) this.activity();
 		const saveNow = this.policy.saveWake && this.unattended;
+		const waiting = (this.machine?.barrierWaiting ?? 0) > 0;
 		const written =
-			this.machine && (this.cadence.due || saveNow) ? await this.checkpointFenced() : null;
+			this.machine && (this.cadence.due || saveNow || waiting)
+				? await this.checkpointFenced()
+				: null;
 		// a machine replaced during the checkpoint belongs to another event, which does not point the alarm
 		if (written === SUPERSEDED) return null;
+		this.barrierHold = waiting && written === null;
 		await this.arm(attended);
 		return written;
 	}

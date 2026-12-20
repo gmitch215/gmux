@@ -168,6 +168,28 @@ describe('DurableStore files', () => {
 		expect(new DurableStore(sql).recover()!.files).toEqual([]);
 	});
 
+	it('writes a path fsynced twice once per call, the later bytes winning, so a window that keeps the last costs one row', () => {
+		const store = new DurableStore(sqlite());
+		const first = store.writeFile(file('/log', 'one\n'));
+		const second = store.writeFile(file('/log', 'one\ntwo\n'));
+		expect([first.rows, second.rows]).toEqual([1, 1]);
+		store.writeCheckpoint(
+			memory(1, () => 1),
+			'{}'
+		);
+		store.writeFile(file('/log', 'one\ntwo\nthree\n'));
+		const back = store.recover()!.files[0]!;
+		expect(new TextDecoder().decode(back.bytes)).toBe('one\ntwo\nthree\n');
+	});
+
+	it('checkpoints one changed page for three rows, the least a barrier can write for an fsync', () => {
+		const store = new DurableStore(sqlite());
+		const m = memory(64, (p) => (p < 40 ? p + 1 : 0));
+		store.writeCheckpoint(m, '{}');
+		m[7 * PAGE] = 99;
+		expect(store.writeCheckpoint(m, '{}')).toMatchObject({ changed: 1, rows: 3 });
+	});
+
 	it('stores an empty file', () => {
 		const store = new DurableStore(sqlite());
 		store.writeFile(file('/e', 'data'));
