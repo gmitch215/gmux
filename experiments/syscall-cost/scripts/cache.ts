@@ -8,7 +8,9 @@ import { Machine } from '../../../src/worker/machine/machine.ts';
  * The statx cache (MachineOptions.syscallCache) on shell workloads: `ls -l /bin` in a loop, a statx
  * of every entry by its absolute path (ash's own PATH search tries execve, not statx), a churn loop
  * (statx of 50 system paths while a conftest file is made and removed in /tmp), retention cases (what
- * a change must and must not end, read from the hit counter) and a mutation script whose output must
+ * a change must and must not end, read from the hit counter), a phase that renames, unlinks and chmods
+ * the 50 paths between statx bursts (verify must meet ended answers and find no mismatch) and a
+ * mutation script whose output must
  * be byte for byte the same with the cache as without, while every hit is checked against the kernel
  * in verify mode, once through the hook and once with the direct fill (MachineOptions.directFill). GMUX_BUILD names the kernel (build/kernel by default); a kernel with patch 0022 only
  * holds answers on its whole generation, one with patch 0029 on the inodes a path crossed.
@@ -29,6 +31,35 @@ const busybox = new WebAssembly.Module(
 );
 const n = Number(process.argv[2] ?? 100);
 
+// whether the answer the table holds for a query is one the kernel's counters have ended
+const isStale = (host: any, held: any, q: any): boolean =>
+	!(held.guards?.length
+		? host.fsCounter(-1) === held.gen &&
+			held.guards.every(([i, v]: [number, number]) => host.fsCounter(i) === v)
+		: held.gen === q.gen);
+
+// the statx queries made while `run` goes, and how many met an answer that had been ended
+async function staleDuring(run: () => Promise<void>) {
+	const P = Machine.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
+	const before = P.statxQuery!;
+	const seen = { queries: 0, stale: 0 };
+	P.statxQuery = function (this: any, me: unknown, args: number[]) {
+		const q = before.call(this, me, args) as any;
+		if (q) {
+			seen.queries++;
+			const held = this.fsCache.get(q.hash);
+			if (held && isStale(this, held, q)) seen.stale++;
+		}
+		return q;
+	};
+	try {
+		await run();
+	} finally {
+		P.statxQuery = before;
+	}
+	return seen;
+}
+
 // per-phase counts of the host's work: userEnv builds, Suspending hook crossings, statx queries that
 // missed (cold or stale against the kernel's counters), fills, route writes, instances, fork spills
 const counting = process.env.COUNT === '1';
@@ -37,6 +68,7 @@ const probe = {
 	instances: 0,
 	userEnvs: 0,
 	hooks: 0,
+	statxHooks: 0,
 	forkSpills: 0,
 	syncFiles: 0,
 	queries: 0,
@@ -55,7 +87,12 @@ if (counting) {
 		};
 	};
 	wrap('userEnv', 'userEnvs');
-	wrap('syscallHook', 'hooks');
+	const syscallHook = P.syscallHook!;
+	P.syscallHook = function (this: unknown, ...args: unknown[]) {
+		probe.hooks++;
+		if (args[3] === 291) probe.statxHooks++;
+		return syscallHook.apply(this, args);
+	};
 	wrap('forkSpill', 'forkSpills');
 	wrap('syncFile', 'syncFiles');
 	const statxQuery = P.statxQuery!;
@@ -65,13 +102,7 @@ if (counting) {
 			probe.queries++;
 			const held = this.fsCache.get(q.hash);
 			if (!held) probe.cold++;
-			else if (
-				!(held.guards?.length
-					? this.fsCounter(-1) === held.gen &&
-						held.guards.every(([i, v]: [number, number]) => this.fsCounter(i) === v)
-					: held.gen === q.gen)
-			)
-				probe.stale++;
+			else if (isStale(this, held, q)) probe.stale++;
 		}
 		return q;
 	};
@@ -123,6 +154,21 @@ const USR = [
 	`mount -t tmpfs none /usr/p/q 2>&1; stat -c "%n" ${P} 2>&1; umount /usr/p/q; stat -c "%n %s" ${P}`,
 	`ln -s ${P} /usr/p/l; stat -c "%n %s" /usr/p/l; stat -L -c "%n %s" /usr/p/l; rm -f /usr/p/l; ln -s /usr/p /usr/p/l; stat -c "%n %s" /usr/p/l; stat -L -c "%n %F" /usr/p/l /usr/p/l/q/f`,
 	'cp /bin/busybox /usr/c/bin/busybox; chroot /usr/c /bin/busybox stat -c "%n %s" /bin/busybox /usr 2>&1; stat -c "%n" /bin/busybox /usr/c/bin/busybox'
+];
+
+// the 50 system paths of the churn loop (P), changed under a cache that has answered for each: renamed
+// away and back, unlinked and linked again, replaced by a file whose mode changes, their directory
+// renamed and chmoded, with a statx of all of them between the changes. Busybox runs by its own path,
+// since the applets the changes need are among the paths
+const BB = '/bin/busybox';
+const SHOW = `${BB} stat -c "%n %F %a" $P 2>&1`;
+const RELINK = `while read p t; do ${BB} ln -s $t $p; done < /tmp/inv.lst`;
+const INVALIDATE = [
+	`for p in $P; do echo $p $(${BB} readlink $p); done > /tmp/inv.lst; ${SHOW}; ${SHOW}`,
+	`for p in $P; do ${BB} mv $p $p.m; done; ${BB} stat -c "%n" $P 2>&1; ${BB} stat -c "%n %F" $(for p in $P; do echo $p.m; done) 2>&1; for p in $P; do ${BB} mv $p.m $p; done; ${SHOW}`,
+	`for p in $P; do ${BB} rm $p; done; ${BB} stat -c "%n" $P 2>&1; ${RELINK}; ${SHOW}`,
+	`for p in $P; do ${BB} rm $p; echo x > $p; done; ${SHOW}; for p in $P; do ${BB} chmod 600 $p; done; ${SHOW}; for p in $P; do ${BB} chmod 755 $p; done; ${SHOW}; for p in $P; do ${BB} rm $p; done; ${RELINK}; ${SHOW}`,
+	`${BB} chmod 700 /usr/bin; ${SHOW}; ${BB} chmod 755 /usr/bin; ${BB} mv /usr/bin /usr/bin2; ${SHOW}; ${BB} mv /usr/bin2 /usr/bin; ${SHOW}`
 ];
 
 interface Retain {
@@ -262,10 +308,24 @@ async function session(syscallCache: boolean | 'verify', directFill = false) {
 		`i=0; while [ $i -lt ${n} ]; do echo x > /tmp/conf$i.c; stat -c %n $P > /dev/null 2>&1; rm -f /tmp/conf$i.c; i=$((i+1)); done`,
 		'@@C'
 	);
-	if (lcOnly) return { loop, churn, retained: [], stats: count(), transcript: '' };
+	const none = { queries: 0, stale: 0, mismatches: 0, lines: 0, gone: 0 };
+	if (lcOnly) return { loop, churn, retained: [], stats: count(), invalidate: none, transcript: '' };
 	let transcript = '';
 	for (const line of MUTATIONS) transcript += await command(line, '@@M');
 	for (const line of USR) transcript += await command(line, '@@U');
+	const m0 = machine.stats.statxMismatches;
+	const t0 = transcript.length;
+	const seen = await staleDuring(async () => {
+		for (const line of INVALIDATE) transcript += await command(line, '@@I');
+	});
+	// the phase's output, to show the changes took: lines printed, and those saying a path was gone
+	const text = transcript.slice(t0);
+	const invalidate = {
+		...seen,
+		mismatches: machine.stats.statxMismatches - m0,
+		lines: text.split('\n').length,
+		gone: text.split('No such file').length - 1
+	};
 	// each case starts from the file as it was left by the one before, named in RETAIN's order
 	const retained: { name: string; kept: boolean | null; hits: number; misses: number }[] = [];
 	await command(`mkdir -p /usr/p/q; echo a > ${P}`, '@@S');
@@ -284,6 +344,7 @@ async function session(syscallCache: boolean | 'verify', directFill = false) {
 		churn,
 		retained,
 		stats: { ...stats, mismatches: machine.stats.statxMismatches },
+		invalidate,
 		transcript
 	};
 }
@@ -323,6 +384,17 @@ console.log(
 		mismatches: { hook: verify.stats.mismatches, direct: verifyDirect.stats.mismatches }
 	})
 );
+// the changes to the 50 paths: queries made, those that met an ended answer, and mismatches among them
+console.log(
+	JSON.stringify({
+		invalidate: {
+			cache: on.invalidate,
+			verify: verify.invalidate,
+			direct: onDirect.invalidate,
+			'direct verify': verifyDirect.invalidate
+		}
+	})
+);
 if (!exact) {
 	// the first line a cache arm answered differently from the cache-off arm
 	const want = off.transcript.split('\n');
@@ -351,6 +423,8 @@ const retentionOk = retention.every((r) => r.ok !== false && r.endedOk !== false
 const pass =
 	exact &&
 	mismatches === 0 &&
+	verify.invalidate.stale > 0 &&
+	verifyDirect.invalidate.stale > 0 &&
 	on.stats.hits > 0 &&
 	onDirect.stats.hits > 0 &&
 	retentionOk &&
