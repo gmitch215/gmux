@@ -52,6 +52,8 @@ flags=(-nostdlib -static -fuse-ld=lld -O2 -ffreestanding -fno-stack-protector -f
 "$llvm/clang" --target=aarch64-linux-gnu "${flags[@]}" -mgeneral-regs-only -Wl,-z,max-page-size=65536 -Wl,-z,separate-code -o "$out/image-a64" "$here/image.c"
 "$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -mno-sse -mno-mmx -o "$out/fds-x86" "$here/fds.c"
 "$llvm/clang" --target=aarch64-linux-gnu "${flags[@]}" -mgeneral-regs-only -o "$out/fds-a64" "$here/fds.c"
+"$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -mno-sse -mno-mmx -o "$out/fsnotify-x86" "$here/fsnotify.c"
+"$llvm/clang" --target=aarch64-linux-gnu "${flags[@]}" -mgeneral-regs-only -o "$out/fsnotify-a64" "$here/fsnotify.c"
 "$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -mno-sse -mno-mmx -o "$out/bigsend-x86" "$here/bigsend.c"
 "$llvm/clang" --target=aarch64-linux-gnu "${flags[@]}" -mgeneral-regs-only -o "$out/bigsend-a64" "$here/bigsend.c"
 "$llvm/clang" --target=x86_64-linux-gnu "${flags[@]}" -mno-sse -mno-mmx -o "$out/prio-x86" "$here/prio.c"
@@ -171,6 +173,10 @@ check loops-x86-small-pieces "$(cat "$here/x86-loops.expected")" 0 "$out/katybug
 check loops-x86-guard "$(cat "$here/x86-loops.expected")" 0 "$out/katybug-epoch" "$out/loops-x86"
 check loops-x86-flat "$(cat "$here/x86-loops.expected")" 0 "$out/katybug-flat" "$out/loops-x86"
 check loops-x86-flat-guard "$(cat "$here/x86-loops.expected")" 0 "$out/katybug-flat-epoch" "$out/loops-x86"
+# the superinstruction count build: its op and pair counters stay in bounds for the fused codes (above KB_PRIM)
+cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -fsanitize=bounds -fno-sanitize-recover=bounds \
+	-DKB_COUNT -DKB_SUPER=1 -o "$out/katybug-count-sup" "$root"/src/gmux/katybug/*.c -lm -lz
+check loops-x86-count-super "$(cat "$here/x86-loops.expected")" 0 "$out/katybug-count-sup" "$out/loops-x86"
 # the same guest on the build with regions: the same output, and the regions are entered
 : > "$out/aot.count"
 check loops-x86-regions "$(cat "$here/x86-loops.expected")" 0 env KATYBUG_COUNT="$out/aot.count" "$out/katybug-aot" "$out/loops-x86"
@@ -322,6 +328,16 @@ for a in x86 a64; do
 	check fds-$a-fork-exec "$fds" 0 env KATYBUG_FORK=exec "$out/katybug" "$out/fds-$a"
 	check fds-$a-low-limit "$fds" 0 bash -c 'ulimit -n 256; exec "$@"' - "$out/katybug" "$out/fds-$a"
 done
+# fsnotify.c: statfs reports the host's file system type and inotify reports a create and a delete in a watched
+# directory (a host without them prints none: macOS has no Linux file system types and no inotify)
+if [ "$(uname)" = Linux ]; then
+	fsn=$'statfs ok\ninotify create ok\ninotify delete ok'
+else
+	fsn=$'statfs none\ninotify none'
+fi
+for a in x86 a64; do
+	check fsnotify-$a "$fsn" 0 "$out/katybug" "$out/fsnotify-$a"
+done
 # bigsend.c: one send of 17 MiB (past 256 pieces at 64 KiB, and past 1024 at 4 KiB) reaches a forked
 # reader whole, through sendto and through sendmsg
 bigsend=$'sendto ok\nsendmsg ok'
@@ -332,15 +348,16 @@ done
 check bigsend-x86-fork-exec "$bigsend" 0 env KATYBUG_FORK=exec "$out/katybug" "$out/bigsend-x86"
 # x86-fork.c: two fork children see the code as it is at the fork, and the parent keeps its own (mode s: code
 # rewritten between the parent's run and the fork, then again in each child; x: rewritten only in the children,
-# after they ran it; y: rewritten in the child before it runs it; c: a function only the child runs); by exec,
-# with every build that changes decoding, and ten times on one KATYBUG_CACHE directory (the child must not
-# use the parent's cache table)
-for mode in s x y c; do
+# after they ran it; y: rewritten in the child before it runs it; c: a function only the child runs; m: string
+# moves after the parent warmed the load and store caches); by exec, with every build that changes decoding,
+# and ten times on one KATYBUG_CACHE directory (the child must not use the parent's cache table)
+for mode in s x y c m; do
 	case $mode in
 		s) want=$'c 009\nd 005\nc 009\nd 005\np 009\nq 007' ;;
 		x) want=$'c 007\nd 005\nc 007\nd 005\np 007\nq 007' ;;
 		y) want=$'c 005\nd 006\nc 005\nd 006\np 007\nq 007' ;;
 		c) want=$'c 029\nd 107\ne 107\nc 029\nd 107\ne 107\np 107\nq 107' ;;
+		m) want=$'c 001\np 001' ;;
 	esac
 	check fork-x86-$mode "$want" 0 "$out/katybug" "$out/fork-x86" $mode
 	for build in katybug katybug-4k katybug-epoch katybug-flat; do
@@ -357,6 +374,17 @@ if [ -n "$taken" ] && [ "$taken" -gt 0 ] 2> /dev/null; then
 	echo "PASS fork-x86-table (the second child took $taken)"
 else
 	echo "FAIL fork-x86-table (blocks taken from the parent's table: '$taken')"
+	failed=1
+fi
+# mode b: a parent table of 40000 blocks (over 4 MiB, sent in chunks): the last child takes most of them
+big=$'c 000\nc 001\nc 002\nc 003\nc 004\nc 005\nc 006\nc 007\nc 008\np 001'
+check fork-x86-b "$big" 0 "$out/katybug" "$out/fork-x86" b
+check fork-x86-b-exec "$big" 0 env KATYBUG_FORK=exec "$out/katybug" "$out/fork-x86" b
+taken=$( (KATYBUG_STATS=1 KATYBUG_FORK=exec "$out/katybug" "$out/fork-x86" b 2>&1 > /dev/null || true) | (grep -o '[0-9]* taken from a table' || true) | tail -1 | cut -d' ' -f1)
+if [ -n "$taken" ] && [ "$taken" -gt 30000 ] 2> /dev/null; then
+	echo "PASS fork-x86-table-big (the last child took $taken)"
+else
+	echo "FAIL fork-x86-table-big (blocks taken from the parent's table: '$taken')"
 	failed=1
 fi
 # prio.c: mknod (x86-64 only), mknodat, getpriority and setpriority, with the errors native Linux
@@ -473,18 +501,24 @@ for variant in fold slice16; do
 	fi
 done
 # fork-hints.c includes fork.c with calloc refused; every other source links in (main.c's main renamed)
+# (fork.c is built here too, for persist-pack)
 hint_objs=()
+pack_objs=()
 for f in "$root"/src/gmux/katybug/*.c; do
-	[ "${f##*/}" = fork.c ] && continue
 	o="$out/hints-${f##*/}.o"
 	defs=
 	[ "${f##*/}" = main.c ] && defs=-Dmain=katybug_main
 	cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -Wall -Wextra -Werror $defs -c "$f" -o "$o"
-	hint_objs+=("$o")
+	[ "${f##*/}" = fork.c ] || hint_objs+=("$o")
+	[ "${f##*/}" = persist.c ] || pack_objs+=("$o")
 done
 cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -Wall -Wextra -Werror \
 	-o "$out/fork-hints" "$here/fork-hints.c" "${hint_objs[@]}" -lm -lz
 check fork-hints "fork-hints ok" 0 "$out/fork-hints"
+# persist-pack.c includes persist.c with every request of 512 KiB or more refused, and packs 40000 blocks
+cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -Wall -Wextra -Werror \
+	-o "$out/persist-pack" "$here/persist-pack.c" "${pack_objs[@]}" -lm -lz
+check persist-pack "persist-pack ok" 0 "$out/persist-pack"
 # prim-rows.c runs every row of prim.c's table on both architectures: a call the row cannot serve gives up and
 # leaves every register and mapped byte as it was, and the table keeps the contract of kb.h
 cc -std=c11 -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -DKB_ZLIB -O2 -Wall -Wextra -Werror -I"$root/src/gmux/katybug" \
