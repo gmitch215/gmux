@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregory Mitchell <me@gmitch215.xyz>
+Date: Sat, 19 Dec 2026 09:30:00 +0000
+Subject: [PATCH] mm/nommu: hand a process's memory out from the lowest free address
+
+Without an MMU a process's data, stack and mappings sit wherever the page
+allocator hands them out, which is the head of a free list. After boot that
+head can be anywhere, and on a 50 MiB machine the first user allocation
+landed at 41 MiB. A fork copies a process's memory up to its highest
+mapping, so a bash that started high cost a 43 MiB copy for 1 MiB of data.
+
+__GFP_LOWADDR makes the allocator take the lowest-addressed free block of
+any order and type that fits (it compares the first 64 blocks of each
+list), split low half first, and skips the per-cpu lists so small requests
+place the same way. do_mmap_private() asks for it, which covers a program's
+data, stack, arguments, malloc's mappings and the copy of the file it execs.
+ramfs asks for it too, so the file a program is mapped from sits low as
+well. Other kernel allocations keep the old order.
+---
+diff --git a/fs/ramfs/inode.c b/fs/ramfs/inode.c
+index b885449..02afb3f 100644
+--- a/fs/ramfs/inode.c
++++ b/fs/ramfs/inode.c
+@@ -90,7 +90,7 @@ struct inode *ramfs_get_inode(struct super_block *sb,
+ 		inode->i_ino = get_next_ino();
+ 		inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
+ 		inode->i_mapping->a_ops = &ramfs_aops;
+-		mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER);
++		mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER | __GFP_LOWADDR);
+ 		mapping_set_unevictable(inode->i_mapping);
+ 		simple_inode_init_ts(inode);
+ 		switch (mode & S_IFMT) {
+diff --git a/include/linux/gfp_types.h b/include/linux/gfp_types.h
+index 1901914..2ac7db2 100644
+--- a/include/linux/gfp_types.h
++++ b/include/linux/gfp_types.h
+@@ -55,6 +55,7 @@ enum {
+ #ifdef CONFIG_LOCKDEP
+ 	___GFP_NOLOCKDEP_BIT,
+ #endif
++	___GFP_LOWADDR_BIT,
+ 	___GFP_LAST_BIT
+ };
+ 
+@@ -289,6 +290,13 @@ enum {
+ /* Disable lockdep for GFP context tracking */
+ #define __GFP_NOLOCKDEP ((__force gfp_t)___GFP_NOLOCKDEP)
+ 
++/*
++ * Take the free block with the lowest address that fits, not the head of a free list.
++ * A machine without an MMU places a process's memory wherever the allocator hands it out,
++ * and a fork copies a process's memory up to its highest address.
++ */
++#define __GFP_LOWADDR ((__force gfp_t)BIT(___GFP_LOWADDR_BIT))
++
+ /* Room for N __GFP_FOO bits */
+ #define __GFP_BITS_SHIFT ___GFP_LAST_BIT
+ #define __GFP_BITS_MASK ((__force gfp_t)((1 << __GFP_BITS_SHIFT) - 1))
+diff --git a/mm/nommu.c b/mm/nommu.c
+index a3b0704..c4c3b29 100644
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -1030,7 +1030,7 @@ static int do_mmap_private(struct vm_area_struct *vma,
+ 	if (sysctl_nr_trim_pages && total - point >= sysctl_nr_trim_pages)
+ 		total = point;
+ 
+-	base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL);
++	base = alloc_pages_exact(total << PAGE_SHIFT, GFP_KERNEL | __GFP_LOWADDR);
+ 	if (!base)
+ 		goto enomem;
+ 
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index a4774e7..b169a59 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1923,6 +1923,45 @@ struct page *__rmqueue_smallest(struct zone *zone, unsigned int order,
+ 	return NULL;
+ }
+ 
++/* how many blocks of one free list are compared for the lowest address */
++#define LOWADDR_SCAN 64
++
++/*
++ * Like __rmqueue_smallest(), but the block with the lowest address of any order that
++ * fits, so memory handed to processes packs at the bottom and a copy of it stays short.
++ */
++static struct page *__rmqueue_lowest(struct zone *zone, unsigned int order)
++{
++	struct page *best = NULL, *page;
++	unsigned int current_order, best_order = 0;
++	int migratetype, best_type = 0;
++
++	/* the free lists of every type, since one pageblock spans a whole small machine */
++	for (migratetype = 0; migratetype < MIGRATE_PCPTYPES; ++migratetype) {
++		for (current_order = order; current_order < NR_PAGE_ORDERS; ++current_order) {
++			struct list_head *list =
++				&zone->free_area[current_order].free_list[migratetype];
++			unsigned int seen = 0;
++
++			list_for_each_entry(page, list, buddy_list) {
++				if (!best || page < best) {
++					best = page;
++					best_order = current_order;
++					best_type = migratetype;
++				}
++				if (++seen == LOWADDR_SCAN)
++					break;
++			}
++		}
++	}
++	if (!best)
++		return NULL;
++
++	page_del_and_expand(zone, best, order, best_order, best_type);
++	trace_mm_page_alloc_zone_locked(best, order, best_type, false);
++	return best;
++}
++
+ 
+ /*
+  * This array describes the order lists are fallen back to when
+@@ -2494,7 +2533,9 @@ __rmqueue(struct zone *zone, unsigned int order, int migratetype,
+ 	 */
+ 	switch (*mode) {
+ 	case RMQUEUE_NORMAL:
+-		page = __rmqueue_smallest(zone, order, migratetype);
++		page = alloc_flags & ALLOC_LOWADDR ?
++			__rmqueue_lowest(zone, order) :
++			__rmqueue_smallest(zone, order, migratetype);
+ 		if (page)
+ 			return page;
+ 		fallthrough;
+@@ -3417,7 +3458,7 @@ struct page *rmqueue(struct zone *preferred_zone,
+ {
+ 	struct page *page;
+ 
+-	if (likely(pcp_allowed_order(order))) {
++	if (likely(pcp_allowed_order(order)) && !(alloc_flags & ALLOC_LOWADDR)) {
+ 		page = rmqueue_pcplist(preferred_zone, zone, order,
+ 				       migratetype, alloc_flags);
+ 		if (likely(page))
+@@ -5420,6 +5461,10 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
+ 	 */
+ 	gfp = current_gfp_context(gfp);
+ 	alloc_gfp = gfp;
++	if (gfp & __GFP_LOWADDR) {
++		ac.alloc_flags |= ALLOC_LOWADDR;
++		fastpath_alloc_flags |= ALLOC_LOWADDR;
++	}
+ 	if (!prepare_alloc_pages(gfp, order, preferred_nid, nodemask, &ac,
+ 			&alloc_gfp, &fastpath_alloc_flags))
+ 		return NULL;
+diff --git a/mm/page_alloc.h b/mm/page_alloc.h
+index b9259de..a607271 100644
+--- a/mm/page_alloc.h
++++ b/mm/page_alloc.h
+@@ -56,6 +56,7 @@
+  * alloc_tag_sub_check().
+  */
+ #define ALLOC_NO_CODETAG       0x1000
++#define ALLOC_LOWADDR		0x2000 /* __GFP_LOWADDR: lowest-addressed free block */
+ 
+ /* Flags that allow allocations below the min watermark. */
+ #define ALLOC_RESERVES (ALLOC_NON_BLOCK|ALLOC_MIN_RESERVE|ALLOC_HIGHATOMIC|ALLOC_OOM)
