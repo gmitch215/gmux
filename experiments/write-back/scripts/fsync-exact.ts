@@ -28,7 +28,7 @@ import { sqlite } from './sqlite.ts';
  * `node --experimental-strip-types experiments/write-back/scripts/fsync-exact.ts` (after boot stage.sh)
  */
 const root = new URL('../../../', import.meta.url).pathname;
-const vendor = join(root, 'experiments/boot/vendor');
+const vendor = process.env.KERNEL_DIR ?? join(root, 'experiments/boot/vendor');
 const read = (name: string) => new Uint8Array(readFileSync(join(vendor, name)));
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const manifest = JSON.parse(readFileSync(join(root, 'build/kernel/manifest.json'), 'utf8'));

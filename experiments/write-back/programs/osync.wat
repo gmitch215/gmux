@@ -2,6 +2,7 @@
 ;; exits 0; exits 1 when the open fails and 2 when a write is short
 (module
 	(@dylink.0 (mem-info (memory 64 4)))
+	(@custom "gmux.abi" (after last) "\01\00\00\00")
 	(import "env" "memory" (memory 1 65536 shared))
 	(import "env" "__stack_pointer" (global $sp (mut i32)))
 	(import "env" "__memory_base" (global $base i32))
