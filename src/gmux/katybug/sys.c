@@ -21,6 +21,10 @@
 #if defined(__APPLE__)
     #include <sys/random.h>
 #endif
+#if defined(__linux__)
+    #include <sys/inotify.h>
+    #include <sys/vfs.h>
+#endif
 
 #include "kb.h"
 
@@ -284,6 +288,9 @@ static int x86_to_generic(uint64_t n) {
         case 271: return 73;  /* ppoll */
         case 280: return 88;  /* utimensat */
         case 285: return 47;  /* fallocate */
+        case 254: return 27;  /* inotify_add_watch */
+        case 255: return 28;  /* inotify_rm_watch */
+        case 294: return 26;  /* inotify_init1 */
         case 288: return 242; /* accept4 */
         case 316: return 276; /* renameat2 */
         case 439: return 439; /* faccessat2 */
@@ -779,22 +786,30 @@ static int64_t utimens(
 }
 
 /* Linux struct statfs (x86-64 and AArch64 alike): type, bsize, blocks, bfree,
-   bavail, files, ffree, fsid, namelen, frsize, flags; the type is not known
-   here and reads 0 */
+   bavail, files, ffree, fsid, namelen, frsize, flags; the type is the host's
+   Linux magic, and 0 on a host without one (tail polls on a type it does not
+   know) */
 static int64_t statfs_guest(
     struct kb_cpu* cpu, int by_fd, uint64_t what, uint64_t buf
 ) {
     struct statvfs sv;
+    char* path = NULL;
     int rc;
     if (by_fd)
         rc = fstatvfs((int) what, &sv);
     else {
-        char* path = kb_str(cpu, what);
+        path = kb_str(cpu, what);
         if (!path) return -14;
         rc = statvfs(path, &sv);
     }
     if (rc < 0) return kb_err(errno);
-    uint64_t f[15] = {0,           sv.f_bsize,  sv.f_blocks,
+    uint64_t type = 0;
+#if defined(__linux__)
+    struct statfs sf;
+    if (!(by_fd ? fstatfs((int) what, &sf) : statfs(path, &sf)))
+        type = (uint64_t) sf.f_type;
+#endif
+    uint64_t f[15] = {type,        sv.f_bsize,  sv.f_blocks,
                       sv.f_bfree,  sv.f_bavail, sv.f_files,
                       sv.f_ffree,  sv.f_fsid,   sv.f_namemax,
                       sv.f_frsize, 0,           0,
@@ -865,6 +880,8 @@ static int64_t rlimit(struct kb_cpu* cpu, int res, uint64_t nv, uint64_t ov) {
  * their own for one past the base */
 static int fd_first(int64_t nr) {
     switch (nr) {
+        case 27:
+        case 28:
         case 29:
         case 32:
         case 44:
@@ -943,7 +960,8 @@ static void syscall_body(struct kb_cpu* cpu) {
                 a[3] = a[2], a[2] = a[1], a[1] = a[0],
                 a[0] = (uint64_t) LINUX_AT_FDCWD;
                 break;
-            case 158: nr = -3; break; /* arch_prctl */
+            case 253: a[0] = 0, nr = 26; break; /* inotify_init */
+            case 158: nr = -3; break;           /* arch_prctl */
             case 82:
                 a[3] = a[1], a[2] = (uint64_t) LINUX_AT_FDCWD, a[1] = a[0],
                 a[0] = (uint64_t) LINUX_AT_FDCWD, nr = 38;
@@ -1651,6 +1669,16 @@ static void syscall_body(struct kb_cpu* cpu) {
                      : -14;
             break;
         }
+#if defined(__linux__)
+        case 26: v = kb_newfd(inotify_init1((int) a[0])); break;
+        case 27: {
+            char* path = kb_str(cpu, a[1]);
+            v = path ? ret(inotify_add_watch((int) a[0], path, (uint32_t) a[2]))
+                     : -14;
+            break;
+        }
+        case 28: v = ret(inotify_rm_watch((int) a[0], (int) a[1])); break;
+#endif
         default: v = kb_net(cpu, nr, a); break;
     }
 done:
