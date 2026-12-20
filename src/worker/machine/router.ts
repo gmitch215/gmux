@@ -9,7 +9,7 @@
  *
  * With the imported global `cache` set, a statx at 0 or 3 first asks the import `c.5`, which answers
  * from the path-query table or returns `MISS`; a miss goes to the hook, which asks the kernel and
- * fills the table. At `CACHE_DIRECT` a miss instead calls the plain import `q.5` (a query id, or a
+ * fills the table. `NOCACHE` goes to the kernel by a tail call, with no hook. At `CACHE_DIRECT` a miss instead calls the plain import `q.5` (a query id, or a
  * negative number for a statx the table never holds, which the kernel then answers by a tail call),
  * calls the kernel with no tail call, and hands the result to `f.5(id, result)`; no suspension
  * crosses the host, but a stack unwind would meet the router's frame, so a machine that unwinds
@@ -35,6 +35,8 @@ export const CACHE_DIRECT = 2;
 export const SYS_STATX = 291;
 /** what `c.5` returns when it has no answer: statx returns 0 or a negative errno */
 export const MISS = 1;
+/** what `c.5` returns for a statx the host would never fill (a relative path, no view): the router calls the kernel */
+export const NOCACHE = 2;
 
 /**
  * the compiled host runtime modules (build/router): the syscall router, the statx hit path and the

@@ -73,7 +73,8 @@
 					(br $bytes))))
 		(i32.const 1))
 
-	;; wasm_syscall_5's arguments for a statx; the cached answer, or 1 for the hook to ask the kernel
+	;; wasm_syscall_5's arguments for a statx; the cached answer, 1 for the hook to ask the kernel and
+	;; fill, or 2 when no answer to this statx is ever kept (no view, a relative path): the kernel alone
 	(func $hit (export "hit")
 		(param $sp i32) (param $tls i32) (param $nr i32) (param $dirfd i32) (param $path i32)
 		(param $flags i32) (param $mask i32) (param $buf i32) (result i32)
@@ -84,12 +85,13 @@
 		(local $slot i32)
 		(local $n i32)
 		(local $i i32)
+		(local $none i32)
 		(block $miss
 			(br_if $miss (i32.load $table offset=8 (i32.const 0)))
 			(local.set $view (call $view))
-			(br_if $miss (i32.eqz (local.get $view)))
+			(if (i32.eqz (local.get $view)) (then (local.set $none (i32.const 1)) (br $miss)))
 			(local.set $key (call $key (local.get $path) (local.get $view) (local.get $flags) (local.get $mask)))
-			(br_if $miss (i64.lt_s (local.get $key) (i64.const 0)))
+			(if (i64.lt_s (local.get $key) (i64.const 0)) (then (local.set $none (i32.const 1)) (br $miss)))
 			(local.set $h (i32.wrap_i64 (local.get $key)))
 			(local.set $len (i32.wrap_i64 (i64.shr_u (local.get $key) (i64.const 32))))
 			(local.set $slot
@@ -135,5 +137,5 @@
 			(i32.store $table (i32.const 0) (i32.add (i32.load $table (i32.const 0)) (i32.const 1)))
 			(return (i32.load $table offset=20 (local.get $slot))))
 		(i32.store $table offset=4 (i32.const 0) (i32.add (i32.load $table offset=4 (i32.const 0)) (i32.const 1)))
-		(i32.const 1))
+		(select (i32.const 2) (i32.const 1) (local.get $none)))
 )

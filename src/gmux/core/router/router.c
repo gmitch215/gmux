@@ -5,6 +5,7 @@
 #define SYS_STATX 291
 #define O_DSYNC 010000
 #define MISS 1
+#define NOCACHE 2
 #define CACHE_DIRECT 2
 
 #define IMPORT(module, name)                                                   \
@@ -112,6 +113,8 @@ int s5(int sp, int tls, int nr, int a, int b, int c, int d, int e) {
     // a hit answers alone; a miss goes to the hook, which fills the cache
     if (cache && nr == SYS_STATX && route != ROUTE_HOOK) {
         int answer = KEEP(c5(sp, tls, nr, a, b, c, d, e));
+        if (answer == NOCACHE) __attribute__
+            ((musttail)) return k5(sp, tls, nr, a, b, c, d, e);
         if (answer != MISS) return answer;
         if (cache != CACHE_DIRECT) return KEEP(h5(sp, tls, nr, a, b, c, d, e));
         // not a tail call, so only a machine that never unwinds may get here

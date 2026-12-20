@@ -74,6 +74,7 @@ export function siteOptions(
 		sharedKernel: true,
 		asyncify: true,
 		execCache: true,
+		syscallCache: true,
 		...host
 	};
 }

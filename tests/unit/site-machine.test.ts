@@ -41,6 +41,13 @@ describe('siteOptions', () => {
 		expect(siteOptions(build(), host).execCache).toBe(true);
 	});
 
+	it('answers statx from the cache, through the hook (the direct fill cannot unwind)', () => {
+		const options = siteOptions(build(), host);
+		expect(options.syscallCache).toBe(true);
+		expect(options.directFill ?? false).toBe(false);
+		expect(options.asyncify).toBe(true);
+	});
+
 	it('registers lighttpd and starts it from the command line only when the build carries it', () => {
 		const plain = siteOptions(build(), host);
 		expect(plain.cmdline).toBe(CMDLINE);

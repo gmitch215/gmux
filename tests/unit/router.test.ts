@@ -10,6 +10,7 @@ import {
 	FS_COUNTERS,
 	FS_MOVES,
 	MISS,
+	NOCACHE,
 	ROUTE_HOOK,
 	ROUTE_KERNEL,
 	ROUTE_WATCH,
@@ -123,6 +124,7 @@ describe('syscall router', () => {
 				const to = goes(route, nr, flags, 5);
 				return { seen: [`${to}5:${a}`], result: (to === 'k' ? 100 : 200) + 5 };
 			}
+			if (hit === NOCACHE) return { seen: [`c5:${a}`, `k5:${a}`], result: 105 };
 			if (hit !== MISS) return { seen: [`c5:${a}`], result: hit };
 			if (cache === CACHE_HOOK) return { seen: [`c5:${a}`, `h5:${a}`], result: 205 };
 			if (id < 0) return { seen: [`c5:${a}`, `q5:${a}`, `k5:${a}`], result: 105 };
@@ -134,7 +136,7 @@ describe('syscall router', () => {
 			let mismatches = 0;
 			for (const cache of [0, CACHE_HOOK, CACHE_DIRECT])
 				for (const route of [ROUTE_WATCH, ROUTE_KERNEL, ROUTE_HOOK, ROUTE_WRITES])
-					for (const hit of [MISS, 0, -2])
+					for (const hit of [MISS, NOCACHE, 0, -2])
 						for (const id of [-1, 3]) {
 							const seen: string[] = [];
 							const k: Record<string, unknown> = {};
@@ -185,7 +187,7 @@ describe('syscall router', () => {
 										mismatches++;
 								}
 						}
-			expect(calls).toBe(3 * 4 * 3 * 2 * 420 * 3);
+			expect(calls).toBe(3 * 4 * 4 * 2 * 420 * 3);
 			expect(mismatches).toBe(0);
 		});
 
@@ -197,6 +199,15 @@ describe('syscall router', () => {
 			expect(want.seen).toEqual([`c5:${a}`, `q5:${a}`, `k5:${a}`, 'f5:3,105']);
 			expect(want.seen).not.toEqual([`c5:${a}`, `q5:${a}`, `k5:${a}`]);
 			expect(want.seen).not.toEqual([`c5:${a}`, `k5:${a}`, `q5:${a}`, 'f5:3,105']);
+			// a NOCACHE answer reaches the kernel alone: not returned as if it were a statx result, and
+			// not sent to the hook or the query
+			for (const cache of [CACHE_HOOK, CACHE_DIRECT]) {
+				const none = expected(cache, ROUTE_WATCH, SYS_STATX, 0, NOCACHE, 3, args);
+				expect(none).toEqual({ seen: [`c5:${a}`, `k5:${a}`], result: 105 });
+				expect(none.result).not.toBe(NOCACHE);
+				expect(none.seen).not.toContain(`h5:${a}`);
+				expect(none.seen).not.toContain(`q5:${a}`);
+			}
 		});
 
 		it('calls the kernel once before it fills, and never fills a query it did not get', () => {
@@ -351,7 +362,7 @@ describe('statx hit path', () => {
 		kernel.view = 0x4321;
 		expect(hit()).toBe(MISS);
 		kernel.view = 0;
-		expect(hit()).toBe(MISS);
+		expect(hit()).toBe(NOCACHE);
 		kernel.view = 0x1234;
 		put(PATH, '/bin/lt');
 		expect(hit()).toBe(MISS);
@@ -359,6 +370,35 @@ describe('statx hit path', () => {
 		expect(hit()).toBe(0);
 		expect(table.misses).toBe(6);
 		expect(table.hits).toBe(1);
+	});
+
+	it('answers NOCACHE for a statx the host never fills, and still counts it as a miss', () => {
+		const { mem, memory, put, hit, table, fill } = rig();
+		fill('/bin/ls');
+		// a relative path, an empty one, one with no terminator in reach, and one past the memory
+		put(PATH, 'bin/ls');
+		expect(hit()).toBe(NOCACHE);
+		put(PATH, '');
+		expect(hit()).toBe(NOCACHE);
+		mem.fill(0x2f, PATH, PATH + 4097);
+		expect(hit()).toBe(NOCACHE);
+		expect(hit(BUF, 0, 0x7ff, memory.buffer.byteLength)).toBe(NOCACHE);
+		expect(table.misses).toBe(4);
+		expect(table.hits).toBe(0);
+		// a held absolute path is never NOCACHE, and an absolute one not held is MISS for the hook
+		put(PATH, '/bin/ls');
+		expect(hit()).toBe(0);
+		put(PATH, '/bin/other');
+		expect(hit()).toBe(MISS);
+	});
+
+	it('leaves verify mode to the hook for every statx, a relative path included', () => {
+		const { put, hit, kernel } = rig(true);
+		put(PATH, 'bin/ls');
+		expect(hit()).toBe(MISS);
+		put(PATH, '/bin/ls');
+		expect(hit()).toBe(MISS);
+		expect(kernel.views).toBe(0);
 	});
 
 	it('compares the path itself when a slot holds another path under the same hash', () => {
