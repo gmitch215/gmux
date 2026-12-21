@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# cc-strict for C++: libc++, libc++abi and libunwind from the prefix scripts/wasm/build-libcxx.sh
+# installed into, wasm exceptions, and cc-strict's own link checks
+here=$(cd "$(dirname "$0")" && pwd)
+p=${CXX_PREFIX:?c++-strict: CXX_PREFIX names the prefix holding libc++}
+# wasm-ld -shared imports and exports every weak default-visibility definition, which cc-strict then refuses
+flags=(-nostdinc++ -isystem "$p/include/c++/v1" -fwasm-exceptions -fvisibility=hidden -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS)
+libs=(-L"$p/lib" -lc++ -lc++abi -lunwind)
+for a in "$@"; do
+	case "$a" in -c | -E | -S | -M | -MM | -v | --version | -dumpversion | -dumpmachine | -print-*) libs=() ;; esac
+done
+# cc-strict repeats the libraries after its entry stub, which names std::terminate
+export GMUX_CXX_LIBS="${libs[*]}"
+exec "${CC_STRICT:-$here/cc-strict}" "${flags[@]}" "$@" "${libs[@]}"

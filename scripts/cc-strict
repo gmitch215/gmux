@@ -71,18 +71,25 @@ printf 'int __gmux_main(int c, char **v, char **e) { return 0; }\n' > "$tmp/prob
 }
 ex=$("$imports" --exports "$tmp/probe.wasm")
 if grep -qx __main_argc_argv <<< "$ex"; then
-	call='int __main_argc_argv(int, char **); return __main_argc_argv(c, v);'
+	decl='int __main_argc_argv(int, char **);' call='return __main_argc_argv(c, v);'
 elif grep -qx __main_void <<< "$ex"; then
-	call='int __main_void(void); return __main_void();'
+	decl='int __main_void(void);' call='return __main_void();'
 elif grep -qx main <<< "$ex"; then
-	call='int main(int, char **, char **); return main(c, v, e);'
+	decl='int main(int, char **, char **);' call='return main(c, v, e);'
 else
 	echo "cc-strict: no main" >&2
 	exit 1
 fi
-printf 'int __gmux_main(int c, char **v, char **e) { %s }\n' "$call" > "$tmp/main.c"
-"$REAL" $TARGET -c "$tmp/main.c" -o "$tmp/main.o" || exit 1
-"$REAL" $SJLJ "${sys[@]}" -nostartfiles "$crt" "$sjlj" "$tag" "$vfork" "$dl" "${fk[@]}" "$@" "$tmp/main.o" -lc || exit $?
+if [ -n "${GMUX_CXX_LIBS:-}" ]; then
+	# a wasm exception nothing catches would end the machine, not the process: terminate instead, for
+	# the static constructors and destructors too, which run inside __libc_start_main
+	printf 'namespace std { [[noreturn]] void terminate() noexcept; }\nextern "C" {\n%s\nint __gmux_main(int c, char **v, char **e) { %s }\nint __real___libc_start_main(int (*)(), int, char **, void (*)(), void (*)(), void (*)());\nint __wrap___libc_start_main(int (*m)(), int c, char **v, void (*i)(), void (*f)(), void (*z)()) { try { return __real___libc_start_main(m, c, v, i, f, z); } catch (...) { std::terminate(); } }\n}\n' "$decl" "$call" > "$tmp/main.cc"
+	"$REAL" $TARGET -fwasm-exceptions -c "$tmp/main.cc" -o "$tmp/main.o" || exit 1
+else
+	printf 'int __gmux_main(int c, char **v, char **e) { %s %s }\n' "$decl" "$call" > "$tmp/main.c"
+	"$REAL" $TARGET -c "$tmp/main.c" -o "$tmp/main.o" || exit 1
+fi
+"$REAL" $SJLJ "${sys[@]}" -nostartfiles "$crt" "$sjlj" "$tag" "$vfork" "$dl" "${fk[@]}" "$@" "$tmp/main.o" ${GMUX_CXX_LIBS:-} ${GMUX_CXX_LIBS:+-Wl,--wrap=__libc_start_main} -lc || exit $?
 [ -f "$out" ] || exit 0
 allowed='^(__wasm_syscall_[0-6]|__wasm_abort|__gmux_vfork|__gmux_vfork_exec|__gmux_vfork_exit|__gmux_fork|__gmux_digest|__gmux_dl(prep|open|sym|close|error)|__stack_pointer|__memory_base|__table_base|__indirect_function_table|memory)$'
 bad=$("$imports" "$out" | grep -v -E "$allowed")
