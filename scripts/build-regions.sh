@@ -29,7 +29,9 @@ stage() {
 	echo "$name: $((SECONDS - t)) s, peak $(sort -n "$out/.rss" | tail -1 | grep . || echo n/a) KiB" | tee -a "$out/stages.txt"
 }
 form() { case $1 in gzip) echo 2 ;; bzip2) echo 0 ;; *) echo 1 ;; esac }
-program() { case $1 in gzip | bzip2) echo busybox-amd64 ;; sqlite) echo sqlite3 ;; bash) echo bash ;; esac }
+# sqlite's table sites cost more than they save on V8, so its dumps lift without --flat; its two workloads are one program
+flat() { case $1 in sqlite | sqlfile) echo ,noflat,prog=sqlite ;; esac }
+program() { case $1 in gzip | bzip2) echo busybox-amd64 ;; sqlite | sqlfile) echo sqlite3 ;; bash) echo bash ;; esac }
 
 if [ ! -d "${2:-}" ]; then
 	echo "regions skipped: no program directory ${2:-}" | tee "$out/SKIPPED"
@@ -39,10 +41,18 @@ bin=$(cd "$2" && pwd)
 export bin out
 # workloads.sh: cmd <command prefix> <workload> prints the workload's command line over $bin and $out
 . "$F/workloads.sh"
+# sqlite's second workload: a file-backed insert, index and select on a new database file each run
+work() {
+	if [ "$2" = sqlfile ]; then
+		echo "$1 $bin/sqlite3 $out/sf.\$\$.db 'pragma synchronous=off; pragma journal_mode=off; create table t(a integer primary key, b text, c integer); begin; with recursive s(x) as (select 1 union all select x+1 from s where x<300000) insert into t select x, hex(x*77), (x*7919)%100003 from s; commit; create index tc on t(c); select count(*), sum(c) from t where c between 1000 and 60000; select group_concat(a) from (select a from t where c=4242 order by a limit 5); select c, count(*) from t group by c order by 2 desc, 1 limit 3;'"
+	else
+		cmd "$@"
+	fi
+}
 
 works=()
 : > "$out/programs.txt"
-for w in gzip bzip2 sqlite bash; do
+for w in gzip bzip2 sqlite sqlfile bash; do
 	p=$(program "$w")
 	want=$(ts "$root/scripts/pin.ts" "$p" sha256)
 	if [ ! -f "$bin/$p" ]; then
@@ -51,7 +61,7 @@ for w in gzip bzip2 sqlite bash; do
 		echo "regions: $p differs from its pin in src/regions.json, the regions of $w are skipped" | tee -a "$out/SKIPPED"
 	else
 		works+=("$w")
-		echo "$p $want" >> "$out/programs.txt"
+		grep -q "^$p " "$out/programs.txt" || echo "$p $want" >> "$out/programs.txt"
 	fi
 done
 if [ "${#works[@]}" = 0 ]; then
@@ -80,7 +90,7 @@ stage_dumps() {
 	for w in "${works[@]}"; do
 		for r in 1 2; do
 			mkdir -p "$out/d$r/hot-$w"
-			sh -c "$(cmd "env -i KATYBUG_SEGMENTS=1 KATYBUG_HOT=$out/d$r/hot-$w $out/hot" "$w")" > /dev/null
+			sh -c "$(work "env -i KATYBUG_SEGMENTS=1 KATYBUG_HOT=$out/d$r/hot-$w $out/hot" "$w")" > /dev/null
 		done
 		a=$(ls -S "$out/d1/hot-$w"/*.hot | head -1)
 		b=$(ls -S "$out/d2/hot-$w"/*.hot | head -1)
@@ -89,7 +99,7 @@ stage_dumps() {
 		else
 			echo "$w: two dumps differ ($(wc -c < "$a") and $(wc -c < "$b") bytes), the first is lifted" >> "$out/dumps.txt"
 		fi
-		echo "$w $(sh -c "$(cmd "env -i $out/interp" "$w")" | md)" >> "$out/want.txt"
+		echo "$w $(sh -c "$(work "env -i $out/interp" "$w")" | md)" >> "$out/want.txt"
 	done
 	if has bash; then
 		mkdir -p "$out/d1/fine-bash"
@@ -105,7 +115,14 @@ stage_ranks() {
 		if [ "$w" = bash ]; then
 			while IFS= read -r r; do specs+=("$hot#1@$r"); done < <(tm "$root/scripts/ts" "$F/functions.ts" --emit-top=371 "$(ls -S "$out/d1/fine-bash"/*.hot | head -1)")
 		else
-			specs+=("$hot#$(form "$w")")
+			specs+=("$hot#$(form "$w")$(flat "$w")")
+		fi
+		# what a table of the recursive statement alone leaves to the interpreter becomes one more region of its dump
+		if [ "$w" = sqlfile ] && has sqlite; then
+			hot=$(ls -S "$out/d1/hot-sqlite"/*.hot | head -1)
+			tm "$root/scripts/ts" "$F/lift.ts" $lift "$out/aot-sqlite.c" 0.999 "$hot#1" 2> "$out/lift-sqlite.log"
+			tm "$root/scripts/ts" "$F/residue.ts" --shape=0.9 --table="$out/aot-sqlite.c" "$hot" > "$out/residue.txt" 2>> "$out/lift-sqlite.log"
+			specs+=("$hot#1$(flat sqlite)@$(cat "$out/residue.txt")")
 		fi
 	done
 	echo "${#specs[@]} regions" >> "$out/ranks.txt"
@@ -117,7 +134,7 @@ stage_lift() {
 	tm "$root/scripts/ts" "$F/lift.ts" $lift --classes "$out/aot-census.c" 0.999 "${specs[@]}" 2> "$out/lift-census.log"
 	tm $cc $nat -I"$K" -DKB_AOT -DKB_COUNT -DKB_EPOCH=1 -DKB_FLAT=$cap -DAOT_CLASS -o "$out/census" "$K"/*.c "$out/aot-census.c" -lm
 	: > "$out/census.count"
-	for w in "${works[@]}"; do sh -c "$(cmd "env -i KATYBUG_COUNT=$out/census.count $out/census" "$w")" > /dev/null; done
+	for w in "${works[@]}"; do sh -c "$(work "env -i KATYBUG_COUNT=$out/census.count $out/census" "$w")" > /dev/null; done
 	tm "$root/scripts/ts" "$F/lift.ts" $lift --flat="$out/census.count" "$out/aot.c" 0.999 "${specs[@]}" 2> "$out/lift.log"
 	grep '^--flat:\|^wrote ' "$out/lift.log" > "$out/lift.txt"
 	cat "$out/lift.txt"
@@ -132,9 +149,9 @@ stage_check() {
 	: > "$out/check.txt"
 	for w in "${works[@]}"; do
 		want=$(awk -v w="$w" '$1 == w { print $2 }' "$out/want.txt")
-		got=$(sh -c "$(cmd "env -i $out/shipped" "$w")" | md)
+		got=$(sh -c "$(work "env -i $out/shipped" "$w")" | md)
 		: > "$out/$w.count"
-		sh -c "$(cmd "env -i KATYBUG_COUNT=$out/$w.count $out/counted" "$w")" > /dev/null
+		sh -c "$(work "env -i KATYBUG_COUNT=$out/$w.count $out/counted" "$w")" > /dev/null
 		insns=$(awk '/^katybug count:/ { for (i = 3; i < NF; i += 2) if ($i == "insns") n += $(i + 1) } END { print n + 0 }' "$out/$w.count")
 		lifted=$(awk '/^katybug count:/ { for (i = 3; i < NF; i += 2) if ($i == "lifted") n += $(i + 1) } END { print n + 0 }' "$out/$w.count")
 		entries=$(awk '/^katybug count:/ { for (i = 3; i < NF; i += 2) if ($i == "entries") n += $(i + 1) } END { print n + 0 }' "$out/$w.count")
