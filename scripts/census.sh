@@ -116,6 +116,7 @@ lib expat https://github.com/libexpat/libexpat/releases/download/R_2_6_3/expat-2
 lib libffi https://github.com/libffi/libffi/releases/download/v3.4.6/libffi-3.4.6.tar.gz libffi.tgz libffi.a
 lib libxml2 https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.4.tar.xz libxml2.txz libxml2.a --without-python --without-lzma --with-zlib=$P
 lib jansson https://github.com/akheron/jansson/releases/download/v2.14/jansson-2.14.tar.gz jansson.tgz libjansson.a
+lib nghttp2 https://github.com/nghttp2/nghttp2/releases/download/v1.64.0/nghttp2-1.64.0.tar.xz nghttp2.txz libnghttp2.a --enable-lib-only --disable-examples --disable-python-bindings --without-libxml2 --without-jemalloc
 lib utillinux https://mirrors.edge.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.4.tar.xz utillinux.txz libmount.a \
 	--disable-all-programs --enable-libmount --enable-libblkid --disable-nls --disable-bash-completion --without-python \
 	--without-systemd --without-udev --without-ncurses --without-readline --without-libz --disable-asciidoc --disable-poman
@@ -150,9 +151,16 @@ prog make $GNU/make/make-4.4.1.tar.gz make.tgz make --disable-nls --without-guil
 STATIC_ARGS="" prog dash http://gondor.apana.org.au/~herbert/dash/files/dash-0.5.12.tar.gz dash.tgz src/dash
 prog xz https://github.com/tukaani-project/xz/releases/download/v5.6.3/xz-5.6.3.tar.gz xz.tgz src/xz/xz --disable-nls --disable-threads --disable-doc --disable-sandbox
 prog curl https://curl.se/download/curl-8.10.1.tar.gz curl.tgz src/curl --with-openssl=$P --without-libpsl --disable-threaded-resolver \
-	--with-zlib=$P --without-brotli --without-zstd --without-nghttp2 --without-libidn2 --disable-ldap --disable-shared ac_cv_func_socket=yes
+	--with-zlib=$P --without-brotli --without-zstd --with-nghttp2=$P --without-libidn2 --disable-ldap --disable-shared ac_cv_func_socket=yes
 (cd $B/curl/*/tests/server && mk curl-server sws sockfilt disabled socksd && checkwasm curl-sws sws && checkwasm curl-sockfilt sockfilt \
 	&& checkwasm curl-disabled disabled && checkwasm curl-socksd socksd)
+(cd $B/curl/*/tests/libtest && mk curl-libtest lib2402 lib2404 lib2405 && checkwasm curl-lib2402 lib2402 \
+	&& checkwasm curl-lib2404 lib2404 && checkwasm curl-lib2405 lib2405)
+# curl with debug support, which six of the HTTP/2 cases need
+(unpack curl-debug https://curl.se/download/curl-8.10.1.tar.gz curl.tgz \
+	&& conf curl-debug --disable-shared --enable-static --with-openssl=$P --without-libpsl --disable-threaded-resolver --with-zlib=$P \
+		--without-brotli --without-zstd --with-nghttp2=$P --without-libidn2 --disable-ldap --enable-debug ac_cv_func_socket=yes \
+	&& mk curl-debug && checkwasm curl-debug src/curl)
 (unpack stunnel https://www.stunnel.org/downloads/archive/5.x/stunnel-5.75.tar.gz stunnel.tgz \
 	&& echo "0c1ef0ed85240974dccb94fe74fb92d6383474c7c0d10e8796d1f781a3ba5683  $D/src/stunnel.tgz" | sha256sum -c - > /dev/null \
 	&& conf stunnel --disable-shared --enable-static --with-ssl=$P --with-threads=fork --disable-systemd --disable-libwrap --disable-fips && mk stunnel && checkwasm stunnel src/stunnel)
@@ -161,6 +169,73 @@ prog curl https://curl.se/download/curl-8.10.1.tar.gz curl.tgz src/curl --with-o
 		-DCMAKE_EXE_LINKER_FLAGS="$LDFLAGS" -DBUILD_STATIC=ON -DWITH_PCRE2=OFF -DWITH_ZLIB=OFF -DWITH_BZIP=OFF > $D/logs$ROUND/lighttpd.configure.log 2>&1 \
 	&& printf 'PLUGIN_INIT(mod_dirlisting)\nPLUGIN_INIT(mod_staticfile)\n' > src/plugin-static.h \
 	&& mk lighttpd -C build lighttpd && checkwasm lighttpd build/build/lighttpd)
+# #endregion
+
+# #region c++
+# libc++ and wasm exceptions through scripts/c++-strict; the check program runs in the machine and must print what the native build prints
+CXXS=/rig/repo/scripts/c++-strict
+(mkdir -p $B/libcxx && /rig/repo/scripts/wasm/build-libcxx.sh $P $B/libcxx > $D/logs$ROUND/libcxx.make.log 2>&1 \
+	&& { [ -f $P/lib/libc++.a ] && record libcxx lib-built libc++.a || record libcxx no-artifact "libc++.a missing"; } \
+	|| record libcxx make-failed "$(firsterr $D/logs$ROUND/libcxx.make.log)")
+(mkdir -p $B/cxx && cd $B/cxx && export CXX_PREFIX=$P \
+	&& $CXXS $CFLAGS -std=c++20 /rig/repo/tests/c/cxx/hello.cc $LDFLAGS -o hello > $D/logs$ROUND/cxx-hello.make.log 2>&1 \
+	&& checkwasm cxx-hello hello \
+	&& { command -v clang++-18 > /dev/null && clang++-18 -std=c++20 -O2 /rig/repo/tests/c/cxx/hello.cc -o hello-native && ./hello-native > native.out 2> native.err; } \
+	&& $TARGET_RUN $B/cxx/hello > machine.out 2> machine.err \
+	&& { cmp -s native.out machine.out && cmp -s native.err machine.err && record cxx-hello-run exact "stdout and stderr match the native build" \
+		|| record cxx-hello-run mismatch "$(diff native.out machine.out | head -3 | tr '\n' ' ' | cut -c1-160)"; } \
+	|| record cxx-hello-run not-run "a build or a run failed")
+# a call to a function nothing defines must not link
+(cd $B/cxx && export CXX_PREFIX=$P && printf 'void missing();\nint main() { missing(); }\n' > refuse.cc \
+	&& if $CXXS $CFLAGS -std=c++20 refuse.cc $LDFLAGS -o refuse > $D/logs$ROUND/cxx-refuse.make.log 2>&1; then
+		record cxx-refuse linked "an undefined symbol linked"
+	else grep -q 'cc-strict: unresolved: .*missing' $D/logs$ROUND/cxx-refuse.make.log && record cxx-refuse refused "cc-strict: unresolved" || record cxx-refuse other "$(firsterr $D/logs$ROUND/cxx-refuse.make.log)"; fi)
+# every way a C++ program ends other than returning from main ends the process, with the native build's status and stdout
+(cd $B/cxx && export CXX_PREFIX=$P && ok=1 \
+	&& for p in term static-throw static-syscalls static-alloc; do
+		$CXXS $CFLAGS -std=c++20 /rig/repo/tests/c/cxx/$p.cc $LDFLAGS -o $p > $D/logs$ROUND/cxx-$p.make.log 2>&1 && checkwasm cxx-$p $p \
+			&& clang++-18 -std=c++20 -O2 /rig/repo/tests/c/cxx/$p.cc -o $p-native 2> /dev/null || ok=0
+	done \
+	&& [ $ok = 1 ] \
+	&& for c in term:uncaught:cxx-uncaught term:abort:cxx-term-abort term:terminate:cxx-term-terminate term:handler:cxx-term-handler \
+		term:catch-terminate:cxx-term-catch-terminate term:noexcept:cxx-term-noexcept term:exit-in-try:cxx-term-exit-in-try static-throw:-:cxx-static-throw \
+		static-syscalls:-:cxx-static-syscalls static-alloc:-:cxx-static-alloc; do
+		IFS=: read -r p m name <<< "$c"
+		./$p-native $m > $name.nout 2> /dev/null
+		nrc=$?
+		timeout 90 $TARGET_RUN $B/cxx/$p $m > $name.out 2> $name.err
+		rc=$?
+		pat=
+		case $m in uncaught | catch-terminate) pat='terminating.*boom' ;; esac
+		if [ $rc = $nrc ] && cmp -s $name.nout $name.out && { [ -z "$pat" ] || grep -q "$pat" $name.err; }; then
+			record $name exact "rc $rc like native"
+		else record $name mismatch "rc $rc, native $nrc $(head -c 100 $name.err | tr '\n' ' ')"; fi
+	done \
+	|| record cxx-term not-run "a build failed")
+# C constructors run once each, in the native order, with malloc and a syscall working in them
+(cd $B/cxx && $CC $CFLAGS /rig/repo/tests/c/cxx/ctors.c $LDFLAGS -o ctors > $D/logs$ROUND/c-ctors.make.log 2>&1 && checkwasm c-ctors ctors \
+	&& clang-18 -O2 /rig/repo/tests/c/cxx/ctors.c -o ctors-native \
+	&& {
+		./ctors-native > ctors.nout
+		nrc=$?
+		timeout 90 $TARGET_RUN $B/cxx/ctors > ctors.out 2> ctors.err
+		rc=$?
+		if [ $rc = $nrc ] && cmp -s ctors.nout ctors.out; then
+			record c-ctors-run exact "rc $rc like native"
+		else record c-ctors-run mismatch "rc $rc, native $nrc $(head -c 100 ctors.out ctors.err | tr '\n' ' ')"; fi
+	} \
+	|| record c-ctors-run not-run "a build failed")
+lib libev http://deb.debian.org/debian/pool/main/libe/libev/libev_4.33.orig.tar.gz libev.tgz libev.a
+lib c-ares https://github.com/c-ares/c-ares/releases/download/v1.34.5/c-ares-1.34.5.tar.gz cares.tgz libcares.a --disable-tests "LDFLAGS=$LDFLAGS -Wl,-Bsymbolic"
+# nghttpx, the HTTP/2 server curl's tests start; apps off threads (no worker threads: its NOTHREADS build)
+(
+	export CXX_PREFIX=$P
+	unpack nghttpx https://github.com/nghttp2/nghttp2/releases/download/v1.64.0/nghttp2-1.64.0.tar.xz nghttp2.txz \
+		&& CXX=$CXXS CXXFLAGS="$CFLAGS" conf nghttpx --prefix=$P --disable-shared --enable-static --enable-app --disable-threads --disable-examples \
+			--disable-python-bindings --without-libxml2 --without-jemalloc --without-systemd --without-neverbleed --without-cunit \
+			"LDFLAGS=$LDFLAGS -Wl,-Bsymbolic" LIBEV_CFLAGS="-I$P/include" LIBEV_LIBS="-L$P/lib -lev" \
+		&& mk llhttp -C third-party CFLAGS="$CFLAGS -U__wasm__" && mk nghttpx && checkwasm nghttpx src/nghttpx
+)
 # #endregion
 
 # #region programs
@@ -175,7 +250,13 @@ prog gzip $GNU/gzip/gzip-1.13.tar.xz gzip.txz gzip
 prog patch $GNU/patch/patch-2.7.6.tar.xz patch.txz src/patch
 prog m4 $GNU/m4/m4-1.4.19.tar.xz m4.txz src/m4 --disable-nls
 prog bison $GNU/bison/bison-3.8.2.tar.xz bison.txz src/bison --disable-nls
-prog bash $GNU/bash/bash-5.2.37.tar.gz bash.tgz bash --without-bash-malloc --disable-nls --with-curses
+(unpack bash $GNU/bash/bash-5.2.37.tar.gz bash.tgz \
+	&& for p in /rig/repo/src/bash/patches/*.patch; do patch -p1 -s < $p || {
+		record bash patch-failed $p
+		exit 1
+	}; done \
+	&& conf bash --disable-shared --enable-static --without-bash-malloc --disable-nls --with-curses \
+		bash_cv_termcap_lib=libncurses --disable-readline && mk bash && checkwasm bash bash)
 prog less https://www.greenwoodsoftware.com/less/less-661.tar.gz less.tgz less --with-regex=posix
 prog nano https://www.nano-editor.org/dist/v8/nano-8.2.tar.xz nano.txz src/nano --disable-nls --enable-utf8
 prog file https://astron.com/pub/file/file-5.45.tar.gz file.tgz src/file --disable-shared
@@ -201,6 +282,8 @@ prog dropbear https://matt.ucc.asn.au/dropbear/releases/dropbear-2024.86.tar.bz2
 	--disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline
 prog openssh https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.9p1.tar.gz openssh.tgz ssh --with-ssl-dir=$P \
 	--with-zlib=$P --disable-strip --without-pam --disable-etc-default-login
+prog sudo https://www.sudo.ws/dist/sudo-1.9.17p2.tar.gz sudo.tgz src/sudo --without-pam --enable-static-sudoers --disable-nls \
+	--disable-shared-libutil --disable-log-server --disable-log-client --disable-hardening --disable-ssp --without-sendmail "LDFLAGS=$LDFLAGS -Wl,-Bsymbolic"
 (unpack perl https://www.cpan.org/src/5.0/perl-5.40.0.tar.gz perl.tgz \
 	&& mkdir -p $B/perl-target \
 	&& { PATH=/rig/repo/scripts/wasm/target:$PATH GMUX_TARGET_RUN=$TARGET_RUN ./Configure -des -Dusecrosscompile \
@@ -236,6 +319,7 @@ prog openssh https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.9p1.
 		&& patch -p1 -s < $SD/wasm32.patch \
 		&& patch -p1 -s < $SD/fiber-threads.patch \
 		&& patch -p1 -s < $SD/libmount.patch \
+		&& patch -p1 -s < $SD/journal.patch \
 		&& mkdir -p $P/lib/pkgconfig \
 		&& $CC $CFLAGS -c $SD/compat.c -o $B/compat.o && $AR rcs $P/lib/libucontext.a $B/compat.o \
 		&& printf 'Name: libucontext\nDescription: stubs\nVersion: 1.3\nLibs: -L%s -lucontext\n' $P/lib > $P/lib/pkgconfig/libucontext.pc \
@@ -267,10 +351,14 @@ EOF
 		record systemd configure-failed "$(grep -m1 -E 'ERROR|error' $D/logs$ROUND/systemd.configure.log | cut -c1-160)"
 		exit
 	}
-	ninja -C $B/systemd-build -k 0 systemd > $D/logs$ROUND/systemd.make.log 2>&1
-	checkwasm systemd $B/systemd-build/systemd
-	# the fiber tests, linked against the static archives: the shared library their targets name does not link here
+	ninja -C $B/systemd-build -k 0 systemd systemctl.standalone journalctl.standalone systemd-journald.standalone > $D/logs$ROUND/systemd.make.log 2>&1
 	$CC $CFLAGS -c $SD/static-destruct.c -o $B/static-destruct.o
+	# journald registers no static destructors, so only its link wants the empty list the tests below get
+	(cd $B/systemd-build && eval "$(ninja -t commands systemd-journald.standalone | tail -n 1) $B/static-destruct.o") >> $D/logs$ROUND/systemd.make.log 2>&1
+	checkwasm systemd $B/systemd-build/systemd
+	# the multicall binary holds only systemd and its executor; the helpers are their own programs
+	for h in systemctl journalctl systemd-journald; do checkwasm $h $B/systemd-build/$h.standalone; done
+	# the fiber tests, linked against the static archives: the shared library their targets name does not link here
 	for t in test-fiber test-fiber-ops test-fiber-io; do
 		ninja -C $B/systemd-build $t.p/src_libsystemd_sd-future_$t.c.o >> $D/logs$ROUND/systemd.make.log 2>&1 \
 			&& (cd $B/systemd-build && $SD/cc.sh -o $t $t.p/src_libsystemd_sd-future_$t.c.o $B/static-destruct.o -L$P/lib \

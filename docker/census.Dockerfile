@@ -15,3 +15,8 @@ RUN curl -fsSL -o /tmp/wabt.tgz \
 	&& tar -xzf /tmp/wabt.tgz -C /opt \
 	&& ln -s /opt/wabt-1.0.36/bin/wasm2wat /opt/wabt-1.0.36/bin/wat2wasm /usr/local/bin/ \
 	&& rm /tmp/wabt.tgz
+# C++20 for the native arm of the census: nghttp2 needs clang 15 or newer or g++ 12 or newer, and the
+# base has g++ 9 (g++ 10 fails its C++20 check); libstdc++ 10 is the newest library this release has
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends clang-18 libstdc++-10-dev \
+	&& rm -rf /var/lib/apt/lists/*
