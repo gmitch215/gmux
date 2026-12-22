@@ -1,0 +1,18 @@
+EV create g: dir CREATE g
+EV write f: dir MODIFY f
+EV write f: file MODIFY
+EV chmod f: dir ATTRIB f
+EV chmod f: file ATTRIB
+EV rename f h: dir MOVED_FROM f
+EV rename f h: dir MOVED_TO h pair
+EV rename f h: file MOVE_SELF
+EV unlink h: file ATTRIB
+EV unlink h: file DELETE_SELF
+EV unlink h: file IGNORED
+EV unlink h: dir DELETE h
+EV create f: dir CREATE f
+EV unlink g f: dir DELETE g
+EV unlink g f: dir DELETE f
+EV rmdir d: dir DELETE_SELF
+EV rmdir d: dir IGNORED
+EV rmdir d: top DELETE ISDIR d

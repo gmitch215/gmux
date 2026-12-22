@@ -38,6 +38,25 @@ static int listed(unsigned long lo, unsigned long hi, unsigned long* end) {
     return 0;
 }
 
+// the highest end address of any line of /proc/self/maps
+static unsigned long highest(void) {
+    int fd = open("/proc/self/maps", O_RDONLY);
+    size_t used = 0;
+    ssize_t n;
+    while (used < sizeof text - 1 &&
+           (n = read(fd, text + used, sizeof text - 1 - used)) > 0)
+        used += n;
+    close(fd);
+    text[used] = 0;
+    unsigned long top = 0;
+    for (char* line = text; line && *line;
+         line = strchr(line, '\n') ? strchr(line, '\n') + 1 : 0) {
+        unsigned long a, b;
+        if (sscanf(line, "%lx-%lx", &a, &b) == 2 && b > top) top = b;
+    }
+    return top;
+}
+
 static long slab_kb(void) {
     char line[128];
     long kb = -1;
@@ -62,6 +81,10 @@ int main(void) {
         r != MAP_FAILED &&
             listed((unsigned long) r, (unsigned long) r + 1, &end)
     );
+
+    // a fork copies a process's memory up to its highest mapping, so on this 50
+    // MiB machine the image, stack and mappings have to sit in the lower half
+    CHECK("every mapping ends below 24 MiB", highest() < (24UL << 20));
 
     CHECK("mremap shrinks it", mremap(r, 4 * PAGE, 2 * PAGE, 0) == r);
     end = 0;

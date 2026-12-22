@@ -145,6 +145,43 @@ static int shared_across_fork(void) {
     return ok;
 }
 
+/* a range the parent mapped twice is one mapping with two lengths: the child
+ * has both, unmaps them in its own memory, and the file lets go of its pages
+ * when the parent has unmapped them too */
+static int doubled_across_fork(void) {
+    size_t len = 16 * 4096;
+    int f = open("/tmp/fork-dup", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    char* a = MAP_FAILED;
+    char* b = MAP_FAILED;
+    if (f >= 0 && ftruncate(f, len) == 0) {
+        a = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+        b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    }
+    pid_t child = b != MAP_FAILED && b == a ? fork() : -1;
+    if (child == 0) _exit(munmap(b, 4096) == 0 && munmap(a, len) == 0 ? 0 : 1);
+    int ok = child > 0 && status_of(child) == 0 && munmap(b, 4096) == 0 &&
+             munmap(a, len) == 0 && ftruncate(f, 0) == 0;
+    if (f >= 0) {
+        close(f);
+        unlink("/tmp/fork-dup");
+    }
+    return ok;
+}
+
+/* a fork child forks twice, and so does each of its children: every process
+ * resumes its own frames and still holds its locals across both forks */
+static int forks_below(int level) {
+    volatile int mine[4] = {level, level * 3, level * 5, level * 7};
+    int sum = 0;
+    for (int i = 0; i < 2; i++) {
+        pid_t p = fork();
+        if (p == 0) _exit(level < 3 ? forks_below(level + 1) ? 0 : 1 : 0);
+        if (p < 0 || status_of(p) != 0) return 0;
+        sum += mine[i] + mine[i + 2];
+    }
+    return sum == 16 * level;
+}
+
 #ifdef __wasm__
 static unsigned long memory_end(void) {
     return (unsigned long) __builtin_wasm_memory_size(0) * 65536;
@@ -388,6 +425,14 @@ int main(int argc, char** argv) {
     CHECK(
         "a fork child's stores to a shared mapping stay in its own memory",
         shared_across_fork()
+    );
+    CHECK(
+        "a fork child unmaps both mappings of a range its parent mapped twice",
+        doubled_across_fork()
+    );
+    CHECK(
+        "a fork child's own forks resume their frames three generations deep",
+        forks_below(1)
     );
     if (!refusals_in_child()) printf("FAIL refusals did not finish\n");
     return 0;

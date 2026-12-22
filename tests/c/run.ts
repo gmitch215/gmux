@@ -157,6 +157,22 @@ function gensCheck(section: string): string[] {
 	return problems;
 }
 
+/** the events tests/c/inotify.c prints, line for line against what native Linux printed */
+const INOTIFY_WANT = readFileSync(new URL('./inotify.expected', import.meta.url), 'utf8')
+	.split('\n')
+	.filter(Boolean);
+function inotifyCheck(section: string): string[] {
+	const got = section
+		.split(/\r?\n/)
+		.filter((line) => line.startsWith('EV '))
+		.map((line) => line.trim());
+	const found: string[] = [];
+	for (let i = 0; i < Math.max(got.length, INOTIFY_WANT.length); i++)
+		if (got[i] !== INOTIFY_WANT[i])
+			found.push(`event ${i}: want "${INOTIFY_WANT[i] ?? ''}", got "${got[i] ?? ''}"`);
+	return found;
+}
+
 /**
  * 8 `sleep 1` and a busy loop on one cpu (the `timers` probe): each sleeper's end-to-end time from
  * /proc/uptime, which has 10 ms steps; the lateness is that time less the second asked for. The
@@ -268,12 +284,29 @@ const probes: Record<string, Probe> = {
 	// host segment; caught at the stack's own bound, not by running off the end of memory
 	stack: { lines: [], passes: 5, host: 'fault: stack overflow' },
 	time: { lines: [], passes: 5 },
+	// tasks that must end by their own timer: a handler that runs while a read blocks, with and without SA_RESTART,
+	// one that exits while stdio holds the read, a signal on a blocked fifo open and on a spinner, a sleep beside a
+	// spinner, and BusyBox timeout over a sleep and over a spinner
+	timeouts: { lines: [], passes: 10 },
 	// a nommu mremap keeps the mapping tree's range in step with the VMA, and 100,000 mmap/munmap
-	// pairs leave no pile of slab behind an RCU grace period, in the memory a Free isolate holds
-	maps: { lines: [], pages: 800, passes: 12 },
+	// pairs leave no pile of slab behind an RCU grace period, in the memory a Free isolate holds; every mapping of the
+	// process ends below 24 MiB, so a fork copies a short memory
+	maps: { lines: [], pages: 800, passes: 13 },
+	// a ramfs file truncated from zero allocates its pages for a shared mapping, and maps shared after every page is written;
+	// fallocate grows a file the same way, keeps the size under KEEP_SIZE, refuses other modes and obeys a grow seal;
+	// pages written apart, grown after a write or regrown are gathered into one block for a shared mapping;
+	// a process that maps a range it already maps shares its VMA (unmaps as often, grows from the same start, refuses
+	// other overlaps), a keep-size fallocate on an empty file reserves its block, another process maps it over the same region;
+	// a private read-only map of a file whose pages are apart overlays one block instead of copying it, and 300 rounds of
+	// the journal's own sequence leave free memory and the region list where they were
+	ramfs: { lines: [], passes: 43, programs: { '/bin/ramfs-map': 'probes/ramfs-map.wasm' } },
 	// the kernel's generation counters (patch 0030) against the state they guard, after each call of a
 	// scripted sequence in this task, a thread, a fork child and an exec
 	gens: { evacuate: true, lines: ['SUMMARY'], passes: 9, check: gensCheck },
+	// statfs names the file system (tail polls when it does not), and the events a watcher of a directory, of a file in
+	// it and of the parent reads for a create, write, chmod, rename, unlink and rmdir, in native Linux's order
+	// (inotify.expected)
+	inotify: { lines: [], passes: 2, check: inotifyCheck },
 	// the missing-name answer (kernel patch 0050) against the lookup it skips: one battery of misses,
 	// creations, renames, links, mounts, relative paths and non-root tasks, run with the answer off, on
 	// and in verify mode, gives one transcript and verify counts no mismatch
@@ -449,7 +482,7 @@ const probes: Record<string, Probe> = {
 		setup: 'ifconfig lo 127.0.0.1 up',
 		evacuate: true,
 		lines: ['exec from a fork child'],
-		passes: 26
+		passes: 28
 	},
 	// sendfile and splice from a file to a socket over lo, to a forked receiver that hashes what arrives;
 	// the lines are the native build's output on x86-64 Linux
@@ -486,7 +519,7 @@ const probes: Record<string, Probe> = {
 	posix: {
 		setup: 'ifconfig lo 127.0.0.1 up; mkdir -p /lua-tests',
 		lines: [],
-		passes: 39
+		passes: 43
 	},
 	// perl's core XS modules as side modules: every extension loads through dlopen, and the script
 	// prints what the same perl prints natively (perl-xs.out)
@@ -656,9 +689,11 @@ const probes: Record<string, Probe> = {
 			'grep -q "^tmpfs /dev/shm tmpfs" /proc/mounts && echo "PASS /dev/shm is a tmpfs" || echo "FAIL no tmpfs on /dev/shm"; ' +
 			'a=$(stat -c %d /); b=$(stat -c %d /dev/shm 2> /dev/null); ' +
 			'[ -n "$b" ] && [ "$a" != "$b" ] && echo "PASS /dev/shm is another device" || echo "FAIL one device"; ' +
-			'echo x > /dev/shm/f && mv /dev/shm/f /tmp/f && [ "$(cat /tmp/f)" = x ] && echo "PASS a move across the devices" || echo "FAIL move across"',
+			'echo x > /dev/shm/f && mv /dev/shm/f /tmp/f && [ "$(cat /tmp/f)" = x ] && echo "PASS a move across the devices" || echo "FAIL move across"; ' +
+			'[ "$(stat -f -c %b /dev/shm)" -gt 0 ] && echo "PASS ramfs reports its blocks" || echo "FAIL ramfs reports no blocks"; ' +
+			'truncate -s 3M /dev/shm/t && [ "$(du -k /dev/shm/t | cut -f1)" -lt 1024 ] && echo "PASS a truncate from zero allocates no pages" || echo "FAIL a truncate from zero allocates pages"',
 		lines: [],
-		passes: 3
+		passes: 5
 	},
 	// a thread cannot change its affinity; a program may set a mask of several cpus and exit (the
 	// kernel once panicked in release_thread)

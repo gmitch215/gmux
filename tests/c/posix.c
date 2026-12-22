@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <linux/sched.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -154,6 +155,10 @@ static void io(void) {
     if (names[0]) printf("answered:%s\n", names);
 }
 
+static void* idle(void* arg) {
+    return arg;
+}
+
 /* cgroup2 (kernel patch 0028): the mount, a child group, a pid moved in and out
  * of it, and clone3's group file descriptor */
 static void cgroups(void) {
@@ -166,13 +171,51 @@ static void cgroups(void) {
         "cgroup2 mounts, cgroup.controllers reads",
         m == 0 && c >= 0 && read(c, b, sizeof b) >= 0
     );
+    int listed = strstr(b, "pids") && strstr(b, "memory");
     int made = mkdir("/tmp/cg/g", 0755) == 0;
     CHECK(
         "cgroup2 child group has cgroup.procs",
         made && access("/tmp/cg/g/cgroup.procs", F_OK) == 0
     );
+    int sub = open("/tmp/cg/cgroup.subtree_control", O_WRONLY);
+    int enabled = sub >= 0 && write(sub, "+pids +memory", 13) > 0;
+    CHECK(
+        "pids and memory are listed and enabled for a child group",
+        listed && enabled && access("/tmp/cg/g/pids.max", F_OK) == 0 &&
+            access("/tmp/cg/g/memory.current", F_OK) == 0
+    );
     int g = open("/tmp/cg/g/cgroup.procs", O_WRONLY);
     int moved = g >= 0 && write(g, s, strlen(s)) > 0;
+    char t[32] = {0};
+    int pc = open("/tmp/cg/g/pids.current", O_RDONLY);
+    CHECK(
+        "pids.current counts the tasks moved into the group",
+        moved && pc >= 0 && read(pc, t, sizeof t - 1) > 0 && atoi(t) == 1
+    );
+    int pm = open("/tmp/cg/g/pids.max", O_WRONLY);
+    int capped = pm >= 0 && write(pm, "1", 1) > 0;
+    pthread_t th;
+    int refused = capped ? pthread_create(&th, 0, idle, 0) : -1;
+    if (refused == 0) pthread_join(th, 0);
+    int lifted = pm >= 0 && write(pm, "max", 3) > 0;
+    int allowed = lifted && pthread_create(&th, 0, idle, 0) == 0;
+    if (allowed) pthread_join(th, 0);
+    CHECK(
+        "pids.max 1 refuses a new thread in the group and max allows one",
+        refused == EAGAIN && allowed
+    );
+    if (refused != EAGAIN || !allowed)
+        printf(
+            "capped %d refused %d lifted %d allowed %d\n", capped, refused,
+            lifted, allowed
+        );
+    memset(t, 0, sizeof t);
+    int mc = open("/tmp/cg/g/memory.current", O_RDONLY);
+    CHECK(
+        "memory.current reads a byte count for the group",
+        mc >= 0 && read(mc, t, sizeof t - 1) > 0 && atol(t) >= 0 &&
+            t[0] >= '0' && t[0] <= '9'
+    );
     int p = open("/proc/self/cgroup", O_RDONLY);
     memset(b, 0, sizeof b);
     CHECK(
@@ -180,10 +223,14 @@ static void cgroups(void) {
         moved && p >= 0 && read(p, b, sizeof b - 1) > 0 && !strcmp(b, "0::/g\n")
     );
     int r = open("/tmp/cg/cgroup.procs", O_WRONLY);
-    CHECK(
-        "the pid moves back and the empty group is removed",
-        r >= 0 && write(r, s, strlen(s)) > 0 && rmdir("/tmp/cg/g") == 0
-    );
+    int back = r >= 0 && write(r, s, strlen(s)) > 0;
+    int gone = 0;
+    // a joined thread leaves its group a moment after pthread_join returns
+    for (int i = 0; back && !gone && i < 100; i++) {
+        gone = rmdir("/tmp/cg/g") == 0;
+        if (!gone) usleep(10000);
+    }
+    CHECK("the pid moves back and the empty group is removed", back && gone);
     struct clone_args a = {
         .flags = CLONE_INTO_CGROUP, .exit_signal = SIGCHLD, .cgroup = -1
     };
