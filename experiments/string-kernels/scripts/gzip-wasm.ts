@@ -74,6 +74,13 @@ const take = () => {
 	}
 };
 const q = () => spawnSync('bash', [quiet, cpu, '1'], { encoding: 'utf8' }).stdout.trim().split(' ')[1] ?? '?';
+const load1 = () => {
+	try {
+		return readFileSync('/proc/loadavg', 'utf8').split(' ')[0]!;
+	} catch {
+		return '?';
+	}
+};
 const sample = async <T extends { ms: number }>(run: () => Promise<T> | T) => {
 	for (let t = 0; ; t++) {
 		take();
@@ -85,7 +92,7 @@ const sample = async <T extends { ms: number }>(run: () => Promise<T> | T) => {
 		}
 		try {
 			const r = await run();
-			return { ...r, q0, q1: q() };
+			return { ...r, q0, q1: q(), load: load1() };
 		} finally {
 			rmdirSync(lock);
 		}
@@ -132,7 +139,7 @@ const boot = async (file: string) => {
 	return { machine, guest };
 };
 
-const columns = 'arm\ttool\tinput\trep\tms\tquiet_before\tquiet_after\tok\tstatus\thost_streams\n';
+const columns = 'arm\ttool\tinput\trep\tms\tquiet_before\tquiet_after\tok\tstatus\thost_streams\tload\n';
 writeFileSync(out, columns);
 console.log(`node ${process.version}, V8 ${process.versions.v8}, cpu ${cpu}`);
 const nat = (input: string) =>
@@ -150,8 +157,8 @@ const gcmd = (arm: string, input: string, file: string) =>
 const rows: string[] = [];
 let failedInARow = 0;
 const dead = new Set<string>();
-const emit = (arm: string, input: string, rep: number, ms: number, q0: string, q1: string, ok: number, status: string, streams: number, tool = 'gzip -dc') => {
-	const row = [arm, tool, input, rep, ms.toFixed(1), q0, q1, ok, status, streams].join('\t');
+const emit = (arm: string, input: string, rep: number, ms: number, q0: string, q1: string, ok: number, status: string, streams: number, load: string, tool = 'gzip -dc') => {
+	const row = [arm, tool, input, rep, ms.toFixed(1), q0, q1, ok, status, streams, load].join('\t');
 	appendFileSync(out, `${row}\n`);
 	rows.push(row);
 	console.log(row);
@@ -166,15 +173,15 @@ for (let rep = 0; rep < reps; rep++) {
 	// the control and the floors natively
 	if (inputs.includes('d8')) {
 		const f = await sample(() => native(`for f in ${files.join(' ')}; do dd if=$f of=/dev/null bs=32768 2> /dev/null; done`));
-		emit('gen-native', 'd8', rep, f.ms, f.q0, f.q1, 1, '-', 0, 'dd');
+		emit('gen-native', 'd8', rep, f.ms, f.q0, f.q1, 1, '-', 0, f.load, 'dd');
 	}
 	for (const input of inputs) {
 		if (!arms.includes('native') || dead.has(`native-${input}`)) continue;
 		const s = await sample(() => native(nat(input)));
-		emit('native', input, rep, s.ms, s.q0, s.q1, Number(s.status === '0'), s.status, 0);
+		emit('native', input, rep, s.ms, s.q0, s.q1, Number(s.status === '0'), s.status, 0, s.load);
 	}
 	// the machine: one boot per file, the arms and floors inside it
-	const sums = new Map<string, { arm: string; input: string; ms: number; q0: number; q1: number; ok: number; streams: number; status: string }>();
+	const sums = new Map<string, { arm: string; input: string; ms: number; q0: number; q1: number; load: number; ok: number; streams: number; status: string }>();
 	for (let i = 0; i < nfiles; i++) {
 		const { machine, guest } = await boot(files[i]);
 		const cells: [string, string][] = [];
@@ -198,10 +205,11 @@ for (let rep = 0; rep < reps; rep++) {
 			}
 			if (arm === 'host' && input !== 'pipe-in') ok &&= Number(streams === 1);
 			else if (arm !== 'gen-guest') ok &&= Number(streams === 0 || arm === 'host');
-			const sum = sums.get(`${arm}-${input}`) ?? { arm, input, ms: 0, q0: 0, q1: 0, ok: 1, streams: 0, status: '0' };
+			const sum = sums.get(`${arm}-${input}`) ?? { arm, input, ms: 0, q0: 0, q1: 0, load: 0, ok: 1, streams: 0, status: '0' };
 			sum.ms += s.ms;
 			sum.q0 = Math.max(sum.q0, Number(s.q0));
 			sum.q1 = Math.max(sum.q1, Number(s.q1));
+			sum.load = Math.max(sum.load, Number(s.load));
 			sum.ok &&= ok;
 			sum.streams += streams;
 			if (s.status !== '0') sum.status = s.status;
@@ -209,6 +217,6 @@ for (let rep = 0; rep < reps; rep++) {
 		}
 	}
 	for (const s of sums.values())
-		emit(s.arm, s.input, rep, s.ms, String(s.q0), String(s.q1), s.ok, s.status, s.streams, s.arm === 'gen-guest' ? 'dd' : 'gzip -dc');
+		emit(s.arm, s.input, rep, s.ms, String(s.q0), String(s.q1), s.ok, s.status, s.streams, String(s.load), s.arm === 'gen-guest' ? 'dd' : 'gzip -dc');
 }
 process.exit(0);

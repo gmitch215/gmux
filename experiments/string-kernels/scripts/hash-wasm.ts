@@ -155,6 +155,13 @@ const take = () => {
 const q = () => spawnSync('bash', [quiet, cpu, '1'], { encoding: 'utf8' }).stdout.trim().split(' ')[1] ?? '?';
 // PROBE, a script that prints one line (no tabs) of the box's state, is recorded before and after each sample
 const probe = () => (process.env.PROBE ? spawnSync('sh', [process.env.PROBE], { encoding: 'utf8' }).stdout.trim() : '-');
+const load1 = () => {
+	try {
+		return readFileSync('/proc/loadavg', 'utf8').split(' ')[0]!;
+	} catch {
+		return '?';
+	}
+};
 const sample = async <T extends { ms: number }>(run: () => Promise<T> | T) => {
 	for (let t = 0; ; t++) {
 		take();
@@ -167,7 +174,7 @@ const sample = async <T extends { ms: number }>(run: () => Promise<T> | T) => {
 		}
 		try {
 			const r = await run();
-			return { ...r, q0, q1: q(), p0, p1: probe() };
+			return { ...r, q0, q1: q(), p0, p1: probe(), load: load1() };
 		} finally {
 			rmdirSync(lock);
 		}
@@ -179,7 +186,7 @@ const native = (cmd: string) => {
 	return { ms: performance.now() - t, text: r.stdout };
 };
 
-writeFileSync(out, 'arm\ttool\tmib\trep\tms\tquiet_before\tquiet_after\tok\tdigest\tstatus\thost_digests\timport_ms\timport_calls\tupdate_ms\tprobe_before\tprobe_after\n');
+writeFileSync(out, 'arm\ttool\tmib\trep\tms\tquiet_before\tquiet_after\tok\tdigest\tstatus\thost_digests\timport_ms\timport_calls\tupdate_ms\tprobe_before\tprobe_after\tload\n');
 console.log(`node ${process.version}, V8 ${process.versions.v8}, cpu ${cpu}`);
 await machine.run(() => output.includes('# '), sleep, 300_000);
 const zero = inputs.includes('zero');
@@ -231,8 +238,9 @@ const floorOf = (mib: number | string) =>
 			? { native: `dd if=${dir}/z512p of=/dev/null bs=32768 2> /dev/null`, guest: '$B/busybox head -c 536870912 /dev/zero > /dev/null' }
 			: { native: floor(dir, mib as number, 'dd'), guest: floor('/tmp', mib as number, '$B/busybox dd') };
 // the eight files in the machine, one at a time: written before the sample, removed after it
-const d8 = async (run: (file: string) => Promise<{ ms: number; text: string; status: string; q0: string; q1: string; p0?: string; p1?: string }>) => {
+const d8 = async (run: (file: string) => Promise<{ ms: number; text: string; status: string; q0: string; q1: string; p0?: string; p1?: string; load: string }>) => {
 	let ms = 0;
+	let load = 0;
 	let q0 = 0;
 	let q1 = 0;
 	let p0 = '-';
@@ -245,13 +253,14 @@ const d8 = async (run: (file: string) => Promise<{ ms: number; text: string; sta
 		ms += s.ms;
 		q0 = Math.max(q0, Number(s.q0));
 		q1 = Math.max(q1, Number(s.q1));
+		load = Math.max(load, Number(s.load));
 		if (i === eight[0]) p0 = s.p0 ?? '-';
 		p1 = s.p1 ?? '-';
 		if (s.status !== '0') status = s.status;
 		text.push(s.text);
 		await guest('$B/busybox rm -f /tmp/d');
 	}
-	return { ms, text: text.join('\n'), status, q0: String(q0), q1: String(q1), p0, p1 };
+	return { ms, text: text.join('\n'), status, q0: String(q0), q1: String(q1), p0, p1, load: String(load) };
 };
 const want = new Map<string, string>();
 const rows: string[] = [];
@@ -297,7 +306,7 @@ for (let rep = 0; rep < Math.max(reps, bigReps); rep++)
 		const ok = c.arm.startsWith('gen') ? 1 : c.arm === 'nohash' ? Number(exit0) : Number(d !== 'none' && d === want.get(key) && exit0);
 		const status = 'status' in s ? s.status : '-';
 		if (!ok) console.log(`check failed: status ${status}, digest ${d}, want ${want.get(key)}, text ${JSON.stringify(s.text.slice(-300))}`);
-		const row = [c.arm, c.tool, c.mib, rep, s.ms.toFixed(1), s.q0, s.q1, ok, d.slice(0, 8), status, machine.stats.digests - h0, (Number(importNs - n0) / 1e6).toFixed(2), importCalls - c0, (Number(updateNs - u0) / 1e6).toFixed(2), s.p0 ?? '-', s.p1 ?? '-'].join('\t');
+		const row = [c.arm, c.tool, c.mib, rep, s.ms.toFixed(1), s.q0, s.q1, ok, d.slice(0, 8), status, machine.stats.digests - h0, (Number(importNs - n0) / 1e6).toFixed(2), importCalls - c0, (Number(updateNs - u0) / 1e6).toFixed(2), s.p0 ?? '-', s.p1 ?? '-', s.load].join('\t');
 		appendFileSync(out, `${row}\n`);
 		rows.push(row);
 		console.log(row);
