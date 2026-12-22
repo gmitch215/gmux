@@ -6,6 +6,8 @@
 # guard (-DKB_EPOCH=1) and lifts with --epochs; EPOCHS=0 lifts without it (the interpreter's guard alone).
 # LIFT_FLAGS adds lift.ts flags (--only=2, which builds one form, so the three runs repeat it).
 # CC (cc) and CC_EXTRA (-DKB_IDENTITY) set the host build; PREBUILT=1 uses the guests already in the out dir.
+# threads (tests/c/katybug/threads.c, musl, static) builds in the GMUX_GATE_ALPINE image (gmux-gate-alpine) and joins the
+# default list when docker has that image: a spin wait on another thread must still reach the scheduler.
 # usage: [KB_EPOCH=1] [EPOCHS=0] [LIFT_FLAGS=--only=2] regs-check.sh <out dir> [guest...]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,18 +27,29 @@ source_of() {
 flags_of() {
 	case $1 in regs) echo "" ;; slots) echo "-mno-sse -mno-mmx -mno-red-zone" ;; prim) echo "-I$T -mno-sse -mno-mmx -mno-red-zone" ;; *) echo "-mno-sse -mno-mmx" ;; esac
 }
+alpine=${GMUX_GATE_ALPINE:-gmux-gate-alpine}
+build_guest() {
+	if [ "$1" = threads ]; then
+		docker run --rm --memory 1g --cpus 2 -u "$(id -u):$(id -g)" -v "$T/threads.c:/s/threads.c:ro" -v "$out:/t" "$alpine" cc -O2 -static -pthread -o /t/threads /s/threads.c
+	else
+		"$llvm/clang" "${flags[@]}" $(flags_of "$1") -o "$out/$1" "$T/$(source_of "$1")"
+	fi
+}
 epoch_cc=
 epoch_lift=
 [ "${KB_EPOCH:-0}" = 1 ] && epoch_cc=-DKB_EPOCH=1
 [ "${EPOCHS:-${KB_EPOCH:-0}}" = 1 ] && epoch_lift=--epochs
 guests=("$@")
-[ "${#guests[@]}" -gt 0 ] || guests=(guest signals faults prim returns pieces fds regs slots epochs flags)
+if [ "${#guests[@]}" -eq 0 ]; then
+	guests=(guest signals faults prim returns pieces fds regs slots epochs flags)
+	docker image inspect "$alpine" > /dev/null 2>&1 && guests+=(threads)
+fi
 $cc -o "$out/hot" -DKB_HOT "$K"/*.c -lm
 $cc -o "$out/plain" "$K"/*.c -lm
 failed=0
 ulimit -S -t 120
 for g in "${guests[@]}"; do
-	[ -n "${PREBUILT:-}" ] || "$llvm/clang" "${flags[@]}" $(flags_of "$g") -o "$out/$g" "$T/$(source_of "$g")"
+	[ -n "${PREBUILT:-}" ] || build_guest "$g"
 	mkdir -p "$out/hot-$g"
 	rm -f "$out/hot-$g"/*.hot
 	KATYBUG_HOT=$out/hot-$g "$out/hot" "$out/$g" > /dev/null 2>&1 || true

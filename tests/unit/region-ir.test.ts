@@ -21,6 +21,22 @@ const clone = (blocks: Block[]): Block[] => parseText(blocks.map(blockText).join
 
 const names = (blocks: Block[]) => matchKernelBlocks(blocks, sigs).map((m) => m.name);
 
+describe('dump parsing', () => {
+	it('reads a fused pair from the shipped runtime as its two plain ops', () => {
+		const [b] = parseText(
+			`block 1000 1008 0 2 5\n${op.PRIM! + 1} 8 33 0 0 16\n${op.ADD} 8 0 0 33 0`
+		);
+		expect(b!.ins.map((x) => x.op)).toEqual([op.MOVI, op.ADD]);
+		expect(b!.ins[0]!.imm).toBe(16n);
+	});
+
+	it('refuses an op past the fused pairs', () => {
+		expect(() => parseText(`block 1000 1008 0 1 5\n${op.PRIM! + 99} 8 0 0 0 0`)).toThrow(
+			/enum kb_super/
+		);
+	});
+});
+
 // a register renamed to its neighbour; rsp and the zero register stay, and a memory group is not a register
 const rename = (blocks: Block[]): Block[] => {
 	const p = (r: number) => {

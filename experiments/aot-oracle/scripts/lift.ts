@@ -45,13 +45,20 @@ import { analyze, vecWrite, type Cls } from './slots.ts';
  * inside, leaving, and through a register. A block outside the ranges, or one that cannot be lifted, is an exit.
  * A dump with its own `@ranges` takes those instead, and the same dump may be listed again for another region.
  *
+ * `--cap=<IR ops>` (default 10000, 0 for none) cuts a region of more ops into several, so no one C function needs more than a
+ * fixed compile budget. The cuts fall in code order where the fewest block runs cross them, and the pieces are regions like
+ * any other: an edge across a cut leaves, or is a direct call under `--calls`.
+ *
  * `--calls` makes an edge from a block of one region to a block of another a direct C call: the callee region's
  * `go` function inlined there, entered at that block and run to wherever it leaves (aot.h states the contract).
  * A call whose block fuses the callee's first block (the dump's blocks run on through direct jumps) is such an
  * edge too, into the callee's next block. Without it every region leaves at such an edge.
  * `LIFT_MUTATE=noreturn` makes it unsound on purpose: a callee's registers are not handed back to the caller.
  * `--noinline` calls the `go` function out of line instead, so the callee's registers cross through the io
- * struct in memory and each form holds one copy of the callee.
+ * struct in memory and each form holds one copy of the callee. `--same-program` says the dumps are all of one program:
+ * a pc is one block across them, owned by the first region that holds it, and a region calls another dump's region for
+ * a block it does not hold itself. A pc in several regions is listed owner first, and every region holding it is attached.
+ * `<dump>#<form>,prog=<name>` says the same of the dumps that share the name, so one table can hold several programs.
  *
  * The flags are the representation ladder's rungs (ladder.sh): `--temps` keeps only architectural
  * registers across blocks and helper calls, `--nogroups` ignores the memory plan's KB_RESOLVE groups,
@@ -104,9 +111,10 @@ import { analyze, vecWrite, type Cls } from './slots.ts';
  *
  * `--flat=<count file>` (with `--epochs`, built with -DKB_EPOCH=1 and -DKB_FLAT=<bytes>) is the same site-bound check in a
  * form that is sound anywhere: the census only says which mapping to look for. A region's epoch slow path finds each one
- * again by its first address (`kb_flat_open`: one block, the right the site needs) and a region reads its bounds from that
- * table as it is entered; a mapping that is gone, in pieces, or without the right has no bound, and every access of its sites
- * takes its cache. A site's fast path is `va - lo < lim`, where lim is 16 less than the mapping's size.
+ * again by its first address (`kb_flat_open`: one block, the right the site needs) and each site reads its bounds from that
+ * table; a mapping that is gone, in pieces, or without the right has no bound, and every access of its sites
+ * takes its cache. A site's fast path is `va - lo < lim`, where lim is 16 less than the mapping's size. A dump given as
+ * `<dump>#<form>,noflat` lifts without the table: its sites keep their caches and its regions never make the table again.
  *
  * `--flatexit` (with `--flat`) drops the cache fallback at a table site: a miss leaves the region at that instruction, every
  * register and flag stored as at a fault and no fault set, and the interpreter runs the instruction (run.c steps one block
@@ -191,6 +199,9 @@ const flagsMode = flagsFlag === undefined ? 'live' : (/^--flags=(all|live|none)$
 if (!flagsMode) throw new Error('--flags takes all, live or none (--flags=live)');
 // a cache that is not cold is current under epochs, so the generation compare is left out
 const G = opt.epochs ? '' : 'q->gen == gen && ';
+// the flags between the cpu and a region's local (aot.h's struct aot_lf)
+const FL_OUT = 'cpu->n = AOT_LN(f); cpu->z = AOT_LZ(f); cpu->c = f.c; cpu->v = f.v; cpu->p = AOT_LP(f);';
+const FL_IN = 'f = AOT_LF(cpu->n, cpu->z, cpu->c, cpu->v, cpu->p);';
 const mutate = process.env.LIFT_MUTATE ?? '';
 if (opt.slots && !(opt.temps && opt.windows)) throw new Error('--slots needs --temps and --windows');
 if (opt.loops && !(opt.temps && opt.windows)) throw new Error('--loop-guards needs --temps and --windows');
@@ -244,14 +255,20 @@ checkForm(globalOnly);
 const coverage = Number(coverageArg);
 // `--ranges=<lo>-<hi>,...` lifts the blocks that start in those code ranges (a function and its callees), however hot
 const globalRanges = [...flags].find((f) => f.startsWith('--ranges='))?.slice(9);
-// a dump of its own form reads <dump>#<0|1|2>[@<lo>-<hi>,...]: ELFs lifted into one table need not share one form
-const specs = dumps.map((d) => {
+// a dump of its own form reads <dump>#<0|1|2>[,noflat][,prog=<name>][@<lo>-<hi>,...]: ELFs lifted into one table need not share
+// one form, `noflat` keeps that dump's checked accesses on their caches under --flat (--flat costs SQLite more than it saves on
+// V8), and dumps with one `prog` are of one program, as --same-program says of every dump
+const dumpSpecs = dumps.map((d) => {
 	const [head = '', own] = d.split('@');
-	const [path = '', formText] = head.split('#');
-	const form = formText === undefined ? undefined : Number(/^[012]$/.test(formText) ? formText : NaN);
+	const [path = '', optText] = head.split('#');
+	const opts = optText === undefined ? [] : optText.split(',');
+	const prog = opts.find((o) => o.startsWith('prog='))?.slice(5);
+	const rest = opts.filter((o) => o !== 'noflat' && !o.startsWith('prog='));
+	if (rest.length > 1 || prog === '') throw new Error(`${d}: a dump takes one form, noflat and prog=<name> (<dump>#1,noflat,prog=sqlite)`);
+	const form = rest[0] === undefined ? undefined : Number(/^[012]$/.test(rest[0]) ? rest[0] : NaN);
 	checkForm(form);
 	const text = own ?? globalRanges;
-	return { path, form, ranges: text === undefined ? undefined : parseRanges(text) };
+	return { path, form, noflat: opts.includes('noflat'), prog, ranges: text === undefined ? undefined : parseRanges(text) };
 });
 // one piece of a mapping (kb.h KB_PIECE_BITS) is the widest window a resolve can cover; --bounds=<bytes> takes less
 const BIG = BigInt(opt.two ? 1 << 16 : ([...flags].find((f) => f.startsWith('--bounds='))?.slice(9) ?? 1 << 16));
@@ -274,20 +291,116 @@ function edgeReport(dump: string, chosen: Block[], direct = 0) {
 	console.error(`${dump}: region ${chosen.length} blocks, ${inside} direct edges inside, ${outside} leaving, ${indirect} jumps through a register, ${syscalls} syscalls${direct ? `, ${direct} of the leaving go straight into another region` : ''}`);
 }
 
+// wasm32 -O2 takes 3 to 3.6 GB for a region of 10,000 ops, 4.6 GB for 15,000 and over 8 GB past 16,000
+const DEFAULT_CAP = 10000;
+const capArg = [...flags].find((f) => f.startsWith('--cap='))?.slice(6);
+const cap = capArg === undefined ? DEFAULT_CAP : Number(capArg);
+if (!(cap >= 0)) throw new Error('--cap takes a count of IR ops (--cap=20000), 0 for none');
+function capCut(sel: ReturnType<typeof selectBlocks>, limit: number) {
+	const ops = (bs: Block[]) => bs.reduce((n, b) => n + b.ins.length, 0);
+	const total = ops(sel.chosen);
+	if (!limit || total <= limit) return [sel];
+	const sorted = [...sel.chosen].sort((x, y) => (x.pc < y.pc ? -1 : x.pc > y.pc ? 1 : 0));
+	const n = sorted.length;
+	const pos = new Map(sorted.map((b, k) => [b.pc, k]));
+	// cross[c]: the runs that go over a cut placed before block c
+	const cross = new Array<number>(n + 2).fill(0);
+	sorted.forEach((b, i) => {
+		const to = edgesOf(b).flatMap((t) => pos.get(t) ?? []);
+		for (const j of to) {
+			cross[Math.min(i, j) + 1]! += Number(b.runs) / to.length;
+			cross[Math.max(i, j) + 1]! -= Number(b.runs) / to.length;
+		}
+	});
+	for (let c = 1; c <= n; c++) cross[c]! += cross[c - 1]!;
+	const upTo = [0];
+	sorted.forEach((b, k) => upTo.push(upTo[k]! + b.ins.length));
+	const cuts = [0];
+	// the last block alone over the limit stays whole (the cut before it is already there)
+	for (let at = 0; at < n - 1 && upTo[n]! - upTo[at]! > limit; ) {
+		const rest = upTo[n]! - upTo[at]!;
+		const pieces = Math.ceil(rest / limit);
+		const want = rest / pieces;
+		// the first piece leaves the rest room in the pieces still to come
+		const least = Math.max(0.8 * want, rest - (pieces - 1) * limit);
+		let best = -1;
+		for (let c = at + 1; c < n; c++) {
+			const size = upTo[c]! - upTo[at]!;
+			if (size > limit) break;
+			if (size < least) continue;
+			if (best < 0 || cross[c]! < cross[best]! || (cross[c] === cross[best] && Math.abs(size - want) < Math.abs(upTo[best]! - upTo[at]! - want))) best = c;
+		}
+		// one block over the limit stays whole
+		if (best < 0) best = Math.min(n - 1, Math.max(at + 1, sorted.findIndex((_, k) => upTo[k]! - upTo[at]! >= want)));
+		cuts.push(best);
+		at = best;
+	}
+	cuts.push(n);
+	const weight = (b: Block) => b.runs * BigInt(b.ins.length);
+	const all = sel.all.reduce((s, b) => s + weight(b), 0n);
+	const pieces = cuts.slice(1).map((hi, k) => {
+		const keepPcs = new Set(sorted.slice(cuts[k], hi).map((b) => b.pc));
+		const chosen = sel.chosen.filter((b) => keepPcs.has(b.pc));
+		return { all: sel.all, chosen, share: Number(chosen.reduce((s, b) => s + weight(b), 0n)) / Number(all) };
+	});
+	const crossing = cuts.slice(1, -1).reduce((s, c) => s + cross[c]!, 0);
+	const runs = sorted.reduce((s, b) => s + Number(b.runs), 0);
+	console.error(`--cap=${limit}: a region of ${total} IR ops (${n} blocks) cut into ${pieces.length} of ${pieces.map((p) => ops(p.chosen)).join(' ')} ops, ${Math.round(crossing)} of ${runs} block runs cross a cut`);
+	return pieces;
+}
+
+// a region's dispatch on a pc: a switch over the pcs themselves compiles to a search of about log2(blocks) compares, so a region
+// of more than 16 blocks looks its block up through a multiplicative hash of the pc's low 32 bits that puts no two of its pcs in one
+// slot, and switches on the block's number, one table jump (a br_table in wasm); the case checks the pc
+function dispatchHash(pcs: bigint[]) {
+	if (pcs.length <= 16 || pcs.length >= 1 << 16) return undefined;
+	const low = pcs.map((pc) => Number(pc & 0xffffffffn));
+	let seed = 0x2545f491;
+	for (let bits = Math.ceil(Math.log2(pcs.length)) + 1; bits <= 16; bits++) {
+		for (let t = 0; t < 4000; t++) {
+			// xorshift32: the same candidates every lift
+			seed ^= seed << 13;
+			seed ^= seed >>> 17;
+			seed ^= seed << 5;
+			const k = (seed | 1) >>> 0;
+			const slot = (v: number) => (Math.imul(v, k) >>> 0) >>> (32 - bits);
+			const seen = new Set(low.map(slot));
+			if (seen.size === pcs.length) return { k, bits, slots: low.map(slot) };
+		}
+	}
+	return undefined;
+}
+
+// --parts=<n>: the regions go into n more files (<out>-p1.c...), regions that call each other into one, so no compile holds
+// them all; <out> keeps the table and the state they share (aot.h's AOT_SHARED)
+const parts = Number([...flags].find((f) => f.startsWith('--parts='))?.slice(8) ?? 1);
+if (!(parts >= 1)) throw new Error('--parts takes a count (--parts=4)');
+const split = parts > 1;
+if (split && opt.classes) throw new Error('--parts keeps no --classes tally');
+const SH = split ? 'AOT_SHARED' : 'static';
+const HID = '__attribute__((visibility("hidden")))';
 // --bind: the mappings' bounds sit in a table filled at start up, so a region loads them as it is entered and the compiler
 // cannot fold them into the code
 const flatTable = bindFile && !opt.bindconst && flat.length
-	? [`static uint64_t aot_flat[${flat.length}][2];`, '__attribute__((constructor)) static void aot_flat_init(void) {', ...flat.map((f, k) => `\taot_flat[${k}][0] = ${hex(f.lo)}; aot_flat[${k}][1] = ${hex(f.span)};`), '}', '']
+	? [
+			`${SH} uint64_t aot_flat[${flat.length}][2];`,
+			...(split ? ['#ifndef AOT_PART'] : []),
+			'__attribute__((constructor)) static void aot_flat_init(void) {',
+			...flat.map((f, k) => `\taot_flat[${k}][0] = ${hex(f.lo)}; aot_flat[${k}][1] = ${hex(f.span)};`),
+			'}',
+			...(split ? ['#endif'] : []),
+			''
+		]
 	: [];
 // --flat: the mappings are found again from their first address when the mapping generation has moved since the table was
 // made (a region's epoch slow path calls this, so a region that is entered finds the table current); lim 0 gives no fast path
 // LIFT_MUTATE=flatrights asks for read rights for a store's mapping, noflatsync makes the table again only while an entry is empty
-const flatSync = flatFile && flat.length
+const flatSync = flatFile && flat.length && dumpSpecs.some((s) => !s.noflat)
 	? [
 			`static const uint64_t aot_fhint[${flat.length}][2] = {${flat.map((f) => `{${hex(f.lo)}, ${f.st && mutate !== 'flatrights' ? 'KB_W' : 'KB_R'}}`).join(', ')}};`,
-			`static struct { uint64_t lo, lim; uint8_t* host; } aot_flat[${flat.length}];`,
-			'static uint32_t aot_flat_mg;',
-			'static int aot_flat_ok;',
+			`${SH} struct { uint64_t lo, lim; uint8_t* host; } aot_flat[${flat.length}];`,
+			`${SH} uint32_t aot_flat_mg;`,
+			`${SH} int aot_flat_ok;`,
 			'static void aot_flat_sync(struct kb_cpu* cpu) {',
 			`\tif (__builtin_expect(${mutate === 'noflatsync' ? `${flat.map((_, k) => `aot_flat[${k}].lim == 0`).join(' || ')} || ` : 'aot_flat_mg != cpu->mapgen || '}!aot_flat_ok, 0)) {`,
 			'\t\tAOT_STAT(flat_sync, 1);',
@@ -300,7 +413,10 @@ const flatSync = flatFile && flat.length
 		]
 	: [];
 const lines: string[] = [...(opt.epochs ? ['#define AOT_EPOCHS 1'] : []), '#include <string.h>', '#include "aot.h"', '', ...flatTable, ...flatSync];
-const table: { pc: bigint; next: bigint; target: bigint; n: number; region: number; idx: number; name: string; pcs: string; copy: boolean }[] = [];
+const prelude = lines.length;
+// each region's lines: its blocks' instructions [a, i), its ok and blk arrays [i, k), the rest [k, e); its entry functions
+const chunks: { a: number; i: number; k: number; e: number; runs: string[] }[] = [];
+const table: { pc: bigint; next: bigint; target: bigint; n: number; region: number; idx: number; name: string; pcs: string; rank: number }[] = [];
 const regionNames: string[] = [];
 const regionSizes: number[] = [];
 const regionSlotted: boolean[] = [];
@@ -308,8 +424,10 @@ let irIns = 0;
 let windowCount = 0;
 let windowsDone = 0;
 
-// each region's blocks, chosen before any is lifted so a call can name the region it enters
-const selected = specs.map(({ path, ranges }) => selectBlocks(path, ranges, coverage));
+// each region's blocks, chosen before any is lifted so a call can name the region it enters; one over the cap is several
+const cutSelected = dumpSpecs.map(({ path, ranges }) => capCut(selectBlocks(path, ranges, coverage), cap));
+const specs = dumpSpecs.flatMap((s, i) => cutSelected[i]!.map(() => s));
+const selected = cutSelected.flat();
 
 // a region of no blocks (a function the run never reached) is dropped unless it is the only one
 const keep = (_: unknown, r: number) => selected[r]!.chosen.length > 0 || specs.length === 1;
@@ -323,9 +441,12 @@ if (!oneForm && live.some((_, r) => formOf(r) !== undefined)) throw new Error('a
 // direct calls: an edge from a block to a block of another region that has no syscall (a syscall can fork or switch
 // threads, and needs every register in the cpu) runs that region inline, from that block to wherever it leaves. An
 // edge that would close a cycle between regions leaves instead, so each callee is emitted before its callers
-// a pc names a block of its own dump's program only: dumps of other programs in the same table reuse the addresses
+// a pc names a block of its own dump's program only: dumps of other programs in the same table reuse the addresses.
+// --same-program says every dump is of one program, so a pc names one block across dumps and a region calls into another
+// dump's region for a block it does not hold
+const sameProgram = flags.has('--same-program');
 const owner = new Map<string, number>();
-const ownerKey = (r: number, pc: bigint) => `${live[r]!.path} ${pc}`;
+const ownerKey = (r: number, pc: bigint) => (sameProgram ? `${pc}` : `${live[r]!.prog ?? live[r]!.path} ${pc}`);
 picked.forEach((p, r) => p.chosen.forEach((b) => owner.has(ownerKey(r, b.pc)) || owner.set(ownerKey(r, b.pc), r)));
 
 // --clone: the return addresses a block pushes (a constant stored through the stack pointer), and the blocks of the dump
@@ -392,26 +513,71 @@ if (opt.clone)
 	});
 if (opt.clone) console.error(`--clone: ${cloneStat.tails} tails, ${cloneStat.blocks} blocks, ${cloneStat.ops} IR ops copied into ${cloned.filter((c) => c.size).length} regions`);
 const noSyscall = picked.map((p) => p.chosen.every((b) => b.ins.every((x) => opName(x.op) !== 'SYSCALL')));
+// LIFT_MUTATE=oldcalls keeps the rules before the cycle breaker weighed edges: a block the region holds itself counts as a call
+// (the edge is a goto all the same) and a cycle is cut where a depth-first walk closes it
+const oldCalls = mutate === 'oldcalls';
+// --noinline: regions may call each other both ways, since a frame knows the regions above it (`am`, a bit per region) and an
+// edge to a block one of them holds returns there instead of calling; LIFT_MUTATE=onecall cuts every cycle as inlined calls must
+const both = opt.calls && opt.noinline && !oldCalls && mutate !== 'onecall';
+// under both, a region with a syscall can be called too: a called frame leaves to its caller before a block with a syscall, which
+// runs when the interpreter enters the region there (LIFT_MUTATE=nosyscalls keeps such regions uncalled)
+const callSys = both && mutate !== 'nosyscalls';
 const calleesOf = picked.map((p, r) => {
 	const out = new Map<bigint, number>();
+	const have = new Set(p.chosen.map((b) => b.pc));
 	if (opt.calls)
 		for (const b of p.chosen)
 			for (const t of edgesOf(b)) {
 				const to = owner.get(ownerKey(r, t));
-				if (to !== undefined && to !== r && noSyscall[to] && !cloned[r]!.has(t)) out.set(t, to);
+				if (to !== undefined && to !== r && (noSyscall[to] || callSys) && !cloned[r]!.has(t) && (oldCalls || !have.has(t))) out.set(t, to);
 			}
 	return out;
 });
+const cut = { edges: 0, runs: 0n };
+const runsInto = (r: number, to: bigint) => picked[r]!.chosen.reduce((s, b) => (edgesOf(b).includes(to) ? s + b.runs : s), 0n);
+const cutEdge = (r: number, to: bigint) => {
+	calleesOf[r]!.delete(to);
+	cut.edges++;
+	cut.runs += runsInto(r, to);
+};
+// a cycle between regions is broken where the fewest block runs cross: region edges go in heaviest first, and one that would
+// close a cycle leaves to the interpreter
+if (!oldCalls && !both) {
+	const pairs = new Map<string, { r: number; c: number; runs: bigint }>();
+	calleesOf.forEach((m, r) =>
+		m.forEach((c, to) => {
+			const k = `${r} ${c}`;
+			const e = pairs.get(k) ?? pairs.set(k, { r, c, runs: 0n }).get(k)!;
+			e.runs += runsInto(r, to);
+		})
+	);
+	const kept = picked.map(() => new Set<number>());
+	const reaches = (from: number, to: number) => {
+		const seen = new Set([from]);
+		const stack = [from];
+		while (stack.length) {
+			const x = stack.pop()!;
+			if (x === to) return true;
+			for (const y of kept[x]!)
+				if (!seen.has(y)) {
+					seen.add(y);
+					stack.push(y);
+				}
+		}
+		return false;
+	};
+	for (const { r, c } of [...pairs.values()].sort((x, y) => (y.runs > x.runs ? 1 : y.runs < x.runs ? -1 : x.r - y.r || x.c - y.c))) {
+		if (!reaches(c, r)) kept[r]!.add(c);
+		else for (const [to, d] of [...calleesOf[r]!]) if (d === c) cutEdge(r, to);
+	}
+}
 const order: number[] = [];
 const visiting: number[] = picked.map(() => 0);
-const cut = { edges: 0, runs: 0n };
 const visit = (r: number) => {
 	visiting[r] = 1;
 	for (const [to, c] of [...calleesOf[r]!]) {
 		if (visiting[c] === 1) {
-			calleesOf[r]!.delete(to);
-			cut.edges++;
-			for (const b of picked[r]!.chosen) if (edgesOf(b).includes(to)) cut.runs += b.runs;
+			if (!both) cutEdge(r, to);
 		} else if (visiting[c] === 0) visit(c);
 	}
 	visiting[r] = 2;
@@ -420,12 +586,94 @@ const visit = (r: number) => {
 picked.forEach((_, r) => visiting[r] || visit(r));
 if (opt.calls) console.error(`--calls: ${cut.edges} edges into another region left to the interpreter to break a cycle between regions, blocks that take them ran ${cut.runs} times`);
 const called = new Set([...calleesOf].flatMap((m) => [...m.values()]));
-// what a caller needs of a region it calls, once that region is emitted
-const info: { name: string; regList: number[]; index: Map<bigint, number>; slotted: boolean }[] = [];
+// each region's slot plan (the slots form), its own registers, and the registers of every region it calls, transitively: a
+// region that can be called or that calls holds every register a helper reads or writes and every register of its callees,
+// so a register is never in the cpu on one side of a call and in a local on the other
+const plans = picked.map((p, r) => {
+	const f = formOf(r);
+	const arch = /^arch (\d+)$/m.exec(readFileSync(live[r]!.path, 'utf8'));
+	const index = new Map(p.chosen.map((b, j) => [b.pc, j]));
+	const found = opt.slots && (f === undefined || f === 2) && (!arch || arch[1] === '0') ? analyze(p.chosen, index, { name: opName, rw, sp: SP, zero: KB_ZERO, span: SPAN, maxSlots: MAX_SLOTS }) : undefined;
+	return found?.promoted.some(Boolean) ? found : undefined;
+});
+const ownRegs = picked.map((p) => {
+	const liveIn = liveInTemps(p.chosen);
+	return [...regionRegs(p.chosen, opt.calls)].filter((x) => !opt.temps || !isTemp(x) || liveIn.has(x));
+});
+const callRegs = picked.map(() => new Set<number>());
+for (let more = true; more; ) {
+	more = false;
+	calleesOf.forEach((m, r) => {
+		for (const c of new Set(m.values()))
+			for (const x of [...ownRegs[c]!, ...callRegs[c]!])
+				if (!callRegs[r]!.has(x)) {
+					callRegs[r]!.add(x);
+					more = true;
+				}
+	});
+}
+// what a caller needs of a region it calls
+const info = picked.map((p, r) => {
+	const regList = [...new Set([...ownRegs[r]!, ...callRegs[r]!])].sort((a, b) => a - b);
+	return { name: `r${r}`, regList, index: new Map(p.chosen.map((b, j) => [b.pc, j])), slotted: !!plans[r] };
+});
+// under both-way calls: a region's bit, the bits of the regions that hold a pc, and of the regions that may be above a region
+// on the stack (any that reaches it by calls, and itself); a call edge checks `am` only where the two can meet. 32 bits keep every
+// mask an immediate; regions that share a bit only return where they could have called. Past 32 regions, bits go hottest region
+// first to a bit no region it can meet on the stack holds (else the bit of the coolest such regions), and a region with no call
+// edge needs none, since it is only ever the outermost frame; LIFT_MUTATE=modbits keeps the region number modulo 32
+const callers = picked.map(() => new Set<number>());
+calleesOf.forEach((m, a) => m.forEach((c) => callers[c]!.add(a)));
+const reachers = picked.map((_, r) => {
+	const seen = new Set([r]);
+	const stack = [r];
+	while (stack.length)
+		for (const a of callers[stack.pop()!]!)
+			if (!seen.has(a)) {
+				seen.add(a);
+				stack.push(a);
+			}
+	return seen;
+});
+const bitOf = picked.map((_, r) => r % 32);
+if (picked.length > 32 && mutate !== 'modbits') {
+	const heat = picked.map((p) => p.chosen.reduce((s, b) => s + b.runs, 0n));
+	const meet = picked.map(() => new Set<number>());
+	for (const s of reachers) for (const a of s) for (const b of s) meet[a]!.add(b);
+	const linked = picked.map((_, r) => r).filter((r) => called.has(r) || calleesOf[r]!.size);
+	bitOf.fill(-1);
+	let shared = 0;
+	for (const r of linked.sort((a, b) => (heat[b]! > heat[a]! ? 1 : heat[b]! < heat[a]! ? -1 : a - b))) {
+		const used = new Array<bigint>(32).fill(-1n);
+		for (const m of meet[r]!) if (m !== r && bitOf[m]! >= 0) used[bitOf[m]!] = (used[bitOf[m]!]! < 0n ? 0n : used[bitOf[m]!]!) + heat[m]!;
+		const free = used.indexOf(-1n);
+		bitOf[r] = free >= 0 ? free : used.indexOf(used.reduce((x, y) => (y < x ? y : x)));
+		if (free < 0) shared++;
+	}
+	if (opt.calls) console.error(`--calls: ${linked.length} regions call or are called, ${shared} share a bit with a region they can meet`);
+}
+const bit = (r: number) => (bitOf[r]! < 0 ? 0n : 1n << BigInt(bitOf[r]!));
+const u32 = (v: bigint) => `0x${v.toString(16)}u`;
+const holders = new Map<string, bigint>();
+picked.forEach((p, r) => p.chosen.forEach((b) => holders.set(ownerKey(r, b.pc), (holders.get(ownerKey(r, b.pc)) ?? 0n) | bit(r))));
+const above = reachers.map((s) => [...s].reduce((m, x) => m | bit(x), 0n));
+// regions emitted so far, and the io structs already defined
+const emitted = new Set<number>();
+const ioDone = new Set<number>();
+const ioStruct = (r: number) => {
+	ioDone.add(r);
+	return [`struct r${r}_io {`, ...info[r]!.regList.map((x) => `\tuint64_t g${x};`), '\tstruct aot_lf f;', '\tint df;', opt.epochs ? '\tuint32_t ep;' : '\tuint32_t gen;', '\tuint64_t gfs;', ...(both ? ['\tuint32_t am;'] : []), '};', ''];
+};
+// the suffixes of a region's go functions, one per form it is emitted in
+const tagsOf = (r: number) => {
+	const f = formOf(r);
+	return f !== undefined ? [''] : ['', ...(opt.regs ? ['p'] : []), ...(plans[r] ? ['s'] : [])];
+};
 
 order.forEach((region) => {
 	only = formOf(region);
 	const dump = live[region]!.path;
+	const flatHere = !!flatFile && !live[region]!.noflat;
 	const { all, chosen, share } = picked[region]!;
 	const ranges = live[region]!.ranges;
 	const calls = calleesOf[region]!;
@@ -440,29 +688,19 @@ order.forEach((region) => {
 	const index =new Map(chosen.map((b, j) => [b.pc, j]));
 	const dead = flagsMode === 'all' ? new Set<string>() : deadFlags(chosen, index, calls, new Map(all.map((b) => [b.pc, b])), { mode: flagsMode, mutate, identity: opt.identity });
 	if (flagsMode !== 'all') console.error(`${dump}: --flags=${flagsMode} drops ${dead.size} of ${chosen.reduce((n, b) => n + b.ins.filter((x) => opName(x.op) === 'FLAGS').length, 0)} flag writes`);
-	const arch =/^arch (\d+)$/m.exec(readFileSync(dump, 'utf8'));
-	const found = opt.slots && (only === undefined || only === 2) && (!arch || arch[1] === '0') ? analyze(chosen, index, { name: opName, rw, sp: SP, zero: KB_ZERO, span: SPAN, maxSlots: MAX_SLOTS }) : undefined;
-	const plan = found?.promoted.some(Boolean) ? found : undefined;
+	const arch = /^arch (\d+)$/m.exec(readFileSync(dump, 'utf8'));
+	const plan = plans[region];
 	if (plan) {
 		const loads = plan.slots.length;
 		console.error(`${dump}: ${plan.promoted.filter(Boolean).length} blocks in ${plan.wins.length} frames, ${loads} slots, windows ${plan.wins.map((w) => w.hi - w.lo).join(' ')} bytes`);
 	}
-	// a region that can be called or that calls holds every register a helper reads or writes and every register of
-	// its callees, so a register is never in the cpu on one side of a call and in a local on the other
-	const regs = regionRegs(chosen, opt.calls);
-	const callee = new Set(calls.values());
-	const extraCross = new Set<number>();
-	for (const c of callee)
-		for (const r of info[c]!.regList) {
-			regs.add(r);
-			extraCross.add(r);
-		}
+	const extraCross = callRegs[region]!;
 	const liveIn = liveInTemps(chosen);
 	if (liveIn.size) console.error(`${dump}: temporaries live across blocks: ${[...liveIn].join(' ')}`);
 	const cross = (r: number) => !opt.temps || !isTemp(r) || liveIn.has(r) || extraCross.has(r);
+	const regList = info[region]!.regList;
 	const reg = (r: number) => (r === KB_ZERO ? '(uint64_t) 0' : `g${r}`);
 	const dst = (r: number) => (r === KB_ZERO ? 'sink' : `g${r}`);
-	const regList = [...regs].filter(cross).sort((a, b) => a - b);
 
 	// the window array's index of each window of a block's fast body
 	const winBase = new Map<number, number[]>();
@@ -476,10 +714,13 @@ order.forEach((region) => {
 		const acc = rights(!!w.store);
 		if (w.two)
 			return [`\t{ uint64_t va = ${at}; ${v.va} = va; ${v.w} = aot_open2(cpu, &${R}_win[${ic}], &${R}_win[${ic + 1}], ${opt.epochs ? '0' : 'gen'}, va, ${len}u, ${acc}, &${v.x}, &${v.bd}); }`];
-		return [
-			`\t{ uint64_t va = ${at}; struct kb_ic* q = &${R}_win[${ic}];${setVa ? ` ${v.va} = va;` : ''}`,
-			`\t  ${v.w} = ${G}${len}u <= q->span && va - q->lo <= q->span - ${len}u ? q->host + (va - q->lo) : kb_host_ic_at(cpu, q, va, ${len}u, ${acc}); }`
-		];
+		// the window's start offsets the cache serves sit beside it (aot_win_at), so a hit is one compare;
+		// LIFT_MUTATE=nolim compares the span and the offset as before
+		const hit =
+			mutate === 'nolim'
+				? `${G}${len}u <= q->span && va - q->lo <= q->span - ${len}u ? q->host + (va - q->lo) : kb_host_ic_at(cpu, q, va, ${len}u, ${acc})`
+				: `${G}va - q->lo < ${R}_wl[${ic}] ? q->host + (va - q->lo) : aot_win_at(cpu, q, &${R}_wl[${ic}], va, ${len}u, ${acc})`;
+		return [`\t{ uint64_t va = ${at}; struct kb_ic* q = &${R}_win[${ic}];${setVa ? ` ${v.va} = va;` : ''}`, `\t  ${v.w} = ${hit}; }`];
 	};
 	// #region loops (--loop-guards)
 	// a loop's windows resolve when it is entered and after a syscall or call inside it; one that fails leaves its accesses
@@ -577,6 +818,59 @@ order.forEach((region) => {
 		return ld.chain[k]!.some((l) => !ld.chain[j]!.includes(l));
 	};
 	// #endregion
+	// #region windows taken across an edge
+	// a block's windows in the plain and precise forms, and the registers a block may write (undefined: any, a syscall)
+	const pinOf = chosen.map((b, j) => {
+		const lh = opt.loops ? loopData(false).hits.get(j) : undefined;
+		return windowsOf(b, false, lh && new Set(lh.keys()));
+	});
+	const writesOf = chosen.map((b) => {
+		const w = new Set<number>();
+		for (const x of b.ins) {
+			const name = opName(x.op);
+			if (name === 'SYSCALL') return undefined;
+			for (const r of rw(x).w) w.add(r);
+			if (name === 'X86STR' || name === 'SSE' || name === 'X87') for (const r of touches(x).w) w.add(r);
+			if (name === 'X86MD') [0, 2].forEach((r) => w.add(r));
+		}
+		return w;
+	});
+	// the windows of block k that block j's windows cover at its exit: same root, a root j does not write, inside the
+	// range, the rights k needs, and resolved for sure (a window with a plain access is checked before j runs)
+	const covered = (j: number, k: number) => {
+		const out = new Map<number, { from: number; delta: bigint }>();
+		const pj = pinOf[j]!;
+		const wr = writesOf[j];
+		if (!wr) return out;
+		pinOf[k]!.wins.forEach((wk, a) => {
+			if (wk.two || (wk.root >= 0 && wr.has(wk.root))) return;
+			const from = pj.wins.findIndex((wj, c) => !wj.two && pj.hard[c] && wj.root === wk.root && wj.lo <= wk.lo && wk.hi <= wj.hi && (!wk.store || !!wj.store));
+			if (from >= 0) out.set(a, { from, delta: wk.lo - pj.wins[from]!.lo });
+		});
+		return out;
+	};
+	// the windows block k takes at H<k>: the set most predecessor runs cover, times its size; an edge whose block covers
+	// them all goes to H<k>, any other to B<k> (LIFT_MUTATE=noinherit resolves every window at every block entry)
+	const predsOf = chosen.map(() => new Set<number>());
+	chosen.forEach((b, j) => edgesOf(b).forEach((t) => index.has(t) && predsOf[index.get(t)!]!.add(j)));
+	const inherit = chosen.map((_, k) => {
+		if (!opt.windows || opt.identity || mutate === 'noinherit' || !pinOf[k]!.wins.length) return new Set<number>();
+		const preds = [...predsOf[k]!].flatMap((j) => (pinOf[j]!.wins.length && !entersLoop(false, j, k) ? [{ j, got: covered(j, k) }] : []));
+		let best = new Set<number>();
+		let score = 0;
+		for (const p of preds) {
+			const s = [...p.got.keys()];
+			const runs = preds.filter((q) => s.every((a) => q.got.has(a))).reduce((n, q) => n + Number(chosen[q.j]!.runs), 0);
+			if (s.length * runs > score) {
+				score = s.length * runs;
+				best = new Set(s);
+			}
+		}
+		return best;
+	});
+	const carriers = inherit.flatMap((s, k) => [...s].map((a) => `hc${k}_${a}`));
+	if (carriers.length) console.error(`${R}: ${inherit.filter((s) => s.size).length} blocks take ${carriers.length} windows from the block before`);
+	// #endregion
 	// the slots form: sm is a block that keeps its frame's slots in locals (the fast body of a promoted
 	// block); every other body of that form only has to enter promoted blocks through their stubs
 	// the other regions' blocks a block's emitted bodies go straight into, for bodyOf to emit the calls
@@ -622,12 +916,12 @@ order.forEach((region) => {
 		const spill = (extra: number[], cat: string) => {
 			body.push(`\tcpu->ipc = ${hex(ipcNow)};`);
 			body.push(...[...regList, ...extra].map((r) => `\tcpu->r[${r}] = g${r};`));
-			body.push('\tcpu->n = f.n; cpu->z = f.z; cpu->c = f.c; cpu->v = f.v; cpu->p = f.p; cpu->df = df;');
+			body.push(`\t${FL_OUT} cpu->df = df;`);
 			body.push(`\tAOT_COUNT_WRC(${cat}, ${state + extra.length});`);
 		};
 		const reload = (cat: string) => {
 			body.push(...regList.map((r) => `\tg${r} = cpu->r[${r}];`));
-			body.push(`\tf.n = cpu->n; f.z = cpu->z; f.c = cpu->c; f.v = cpu->v; f.p = cpu->p; df = cpu->df;${opt.epochs ? '' : ' gen = cpu->mapgen;'}`);
+			body.push(`\t${FL_IN} df = cpu->df;${opt.epochs ? '' : ' gen = cpu->mapgen;'}`);
 			if (precise) body.push('\tgfs = cpu->fs;');
 			body.push(`\tAOT_COUNT_RDC(${cat}, ${state + (precise ? 1 : 0) - (opt.epochs ? 1 : 0)});`);
 		};
@@ -638,14 +932,14 @@ order.forEach((region) => {
 			const rs = [...new Set([...t.r, ...t.w])].filter(held);
 			body.push(`\tcpu->ipc = ${hex(ipcNow)};`);
 			body.push(...rs.map((r) => `\tcpu->r[${r}] = g${r};`));
-			if (t.flags) body.push('\tcpu->n = f.n; cpu->z = f.z; cpu->c = f.c; cpu->v = f.v; cpu->p = f.p;');
+			if (t.flags) body.push(`\t${FL_OUT}`);
 			if (t.df) body.push('\tcpu->df = df;');
 			body.push(`\tAOT_COUNT_WRC(${cat}, ${1 + rs.length + (t.flags ? 5 : 0) + (t.df ? 1 : 0)});`);
 		};
 		const reloadTouch = (t: Touch, cat: string) => {
 			const ws = [...new Set(t.w)].filter((r) => regList.includes(r));
 			body.push(...ws.map((r) => `\tg${r} = cpu->r[${r}];`));
-			if (t.flags) body.push('\tf.n = cpu->n; f.z = cpu->z; f.c = cpu->c; f.v = cpu->v; f.p = cpu->p;');
+			if (t.flags) body.push(`\t${FL_IN}`);
 			if (!opt.epochs) body.push('\tgen = cpu->mapgen;');
 			body.push(`\tAOT_COUNT_RDC(${cat}, ${ws.length + (t.flags ? 5 : 0) + (opt.epochs ? 0 : 1)});`);
 		};
@@ -655,14 +949,24 @@ order.forEach((region) => {
 			if (k === undefined && calls.has(to)) {
 				const c = info[calls.get(to)!]!;
 				edges.add(to);
-				return `{ if (AOT_CONTINUE(${c.name}_ok[${c.index.get(to)}], ${to <= from ? 1 : 0})) goto K${j}_${to.toString(16)}; pc = ${hex(to)}; goto out; }`;
+				// a region above this frame that holds the block goes on there when this frame returns
+				const up = both ? (holders.get(ownerKey(region, to)) ?? 0n) & above[region]! : 0n;
+				const free = up ? ` && !(am & ${u32(up)})` : '';
+				return `{ if (AOT_CONTINUE(${c.name}_ok[${c.index.get(to)}], ${to <= from ? 1 : 0})${free}) goto K${j}_${to.toString(16)}; pc = ${hex(to)}; goto out; }`;
 			}
 			if (k === undefined) return `{ pc = ${hex(to)}; goto out; }`;
 			const kind = !slotted || !plan ? 'plain' : sm ? plan.edge(j, k, exitD(i)) : plan.promoted[k] ? 'stub' : 'plain';
 			const fix = kind === 'carry' ? plan!.need[k]!.filter((s) => !V.has(s)) : [];
 			// an edge into a loop from outside it goes through that loop's stub, which resolves its windows
 			const L = entersLoop(slotted, j, k) ? 'L' : '';
-			const take = fix.length ? `{ ${fix.map(slotLoad).join(' ')} AOT_COUNT_CAT(AOT_C_FIX, 0, ${fix.length}); goto ${L}B${k}; }` : `goto ${L}${kind === 'stub' ? 'E' : 'B'}${k};`;
+			const inh = inherit[k]!;
+			const got = fast && !slotted && !L && inh.size ? covered(j, k) : undefined;
+			const hand = got && [...inh].every((a) => got.has(a)) ? [...inh].map((a) => `hc${k}_${a} = w${got.get(a)!.from}${got.get(a)!.delta ? ` + ${got.get(a)!.delta}` : ''};`) : undefined;
+			const take = fix.length
+				? `{ ${fix.map(slotLoad).join(' ')} AOT_COUNT_CAT(AOT_C_FIX, 0, ${fix.length}); goto ${L}B${k}; }`
+				: hand
+					? `{ ${hand.join(' ')} goto H${k}; }`
+					: `goto ${L}${kind === 'stub' ? 'E' : 'B'}${k};`;
 			return `{ if (AOT_CONTINUE(${R}_ok[${k}], ${to <= from ? 1 : 0})) ${take} pc = ${hex(to)}; goto out; }`;
 		};
 		const fault = (why?: string, sig?: number) =>
@@ -694,9 +998,15 @@ order.forEach((region) => {
 		// loaded when it was entered (flo, fsp, fh), or as constants under --bindconst; a miss takes the site's cache as before
 		const flatOf = (site: number) => {
 			const k = bound.get(site);
-			if (k === undefined) return undefined;
+			if (k === undefined || (flatFile && !flatHere)) return undefined;
 			const f = flat[k]!;
-			const t = opt.bindconst ? { lo: hex(f.lo), sp: hex(f.span), h: `AOT_HOST(${hex(f.lo)})` } : { lo: `flo${k}`, sp: `fsp${k}`, h: `fh${k}` };
+			// --flat reads the table at the site: a region's locals do not fit in registers, so a copy of every mapping's
+			// bounds taken at entry cost loads and stack stores on every entry and saved no load at a site
+			const t = opt.bindconst
+				? { lo: hex(f.lo), sp: hex(f.span), h: `AOT_HOST(${hex(f.lo)})` }
+				: flatFile
+					? { lo: `aot_flat[${k}].lo`, sp: `aot_flat[${k}].lim`, h: `aot_flat[${k}].host` }
+					: { lo: `flo${k}`, sp: `fsp${k}`, h: `fh${k}` };
 			// --flat: sp is how many bytes an access may start in (16 less than the mapping), so one compare and no width
 			// LIFT_MUTATE=flatlow32 compares the low 32 bits of the distance alone, so an address 4 GiB above the mapping hits it
 			const dist = mutate === 'flatlow32' ? `(uint32_t) (va - ${t.lo})` : `va - ${t.lo}`;
@@ -741,8 +1051,10 @@ order.forEach((region) => {
 			const ids = loopIds(loops, j);
 			return ids.length ? [...openLoops(loops, ids), `\tAOT_STAT(win_enter, ${ids.length});`, '\tAOT_STAT(reval, 1);'] : [];
 		};
+		// a called frame hands a block with a syscall to its caller untouched, and the interpreter runs it
+		const defer = callSys && called.has(region) && b.ins.some((x) => opName(x.op) === 'SYSCALL') ? [`\tif (io) { pc = ${hex(b.pc)}; goto out; }`] : [];
 		// the checked copy runs the block the fast body already counted
-		body.push(`${label}: {`, `\tstruct kb_ic* ic = ${R}_blk[${j}]->ic;`, '\t(void) ic;', mode === 'slow' ? '\tAOT_STAT(win_slow, 1);' : `\tAOT_COUNT_BLOCK(${R}_blk[${j}]);`);
+		body.push(`${label}: {`, ...defer, `\tstruct kb_ic* ic = ${R}_blk[${j}]->ic;`, '\t(void) ic;', mode === 'slow' ? '\tAOT_STAT(win_slow, 1);' : `\tAOT_COUNT_BLOCK(${R}_blk[${j}]);`);
 		if (temps.length) body.push(`\tuint64_t ${temps.map((r) => `g${r}`).join(', ')};`);
 		if (pin.wins.length) {
 			const key = sm ? -1 - j : j;
@@ -763,6 +1075,19 @@ order.forEach((region) => {
 			const must = pin.wins.map((_, k) => k).filter((k) => pin.hard[k]);
 			body.push(`\tAOT_STAT(win_enter, ${pin.wins.length});`);
 			if (must.length) body.push(`\tif (!(${must.map((k) => `w${k}`).join(' && ')})) goto S${j};`);
+			// H<j>: entered from a block whose windows cover these, handed over in hc<j>_<k>; the others resolve as above
+			const inh = fast && !slotted ? inherit[j]! : new Set<number>();
+			if (inh.size) {
+				body.push(`\tgoto T${j};`, `H${j}:`, ...defer, `\tic = ${R}_blk[${j}]->ic;`, `\tAOT_COUNT_BLOCK(${R}_blk[${j}]);`);
+				pin.wins.forEach((w, k) => {
+					if (!inh.has(k)) return void body.push(...open(w, { w: `w${k}`, va: `va${k}`, x: `x${k}`, bd: `bd${k}` }, ics![k]!, indexed.includes(k)));
+					body.push(`\tw${k} = hc${j}_${k};${indexed.includes(k) ? ` va${k} = ${w.root < 0 ? hex(w.lo) : `${reg(w.root)} + ${imm64(w.lo)}`};` : ''}`);
+				});
+				const rest = must.filter((k) => !inh.has(k));
+				body.push(`\tAOT_STAT(win_enter, ${pin.wins.length - inh.size});`);
+				if (rest.length) body.push(`\tif (!(${rest.map((k) => `w${k}`).join(' && ')})) goto S${j};`);
+				body.push(`T${j}: ;`);
+			}
 		}
 		const op = (x: Ins, i: number) => {
 			if (b.pcs) ipc = BigInt.asUintN(64, b.pc + BigInt(b.pcs[i]!));
@@ -925,22 +1250,22 @@ order.forEach((region) => {
 					m++;
 					break;
 				case 'FLAGS':
-					if (!dead.has(`${j}:${i}`)) body.push(`\taot_flags(&f, ${x.imm}, ${B}, ${C}, ${A}, ${W});`);
+					if (!dead.has(`${j}:${i}`)) body.push(`\taot_lflags(&f, ${x.imm}, ${B}, ${C}, ${A}, ${W});`);
 					break;
-				case 'SETCC': body.push(`\t${D} = (uint64_t) aot_cond(&f, ${x.imm});`); break;
-				case 'SEL': body.push(`\t${D} = aot_cond(&f, ${x.imm}) ? ${B} : ${C};`); break;
-				case 'BR': body.push(`\tif (aot_cond(&f, ${x.imm})) ${leave(b.pc, b.target, i)}`); break;
+				case 'SETCC': body.push(`\t${D} = (uint64_t) aot_lcond(&f, ${x.imm});`); break;
+				case 'SEL': body.push(`\t${D} = aot_lcond(&f, ${x.imm}) ? ${B} : ${C};`); break;
+				case 'BR': body.push(`\tif (aot_lcond(&f, ${x.imm})) ${leave(b.pc, b.target, i)}`); break;
 				case 'BRZ': body.push(`\tif ((${A} != 0) == ${x.imm !== 0n ? 1 : 0}) ${leave(b.pc, b.target, i)}`); break;
 				case 'EXIT': {
 					const to = BigInt.asUintN(64, b.pc + BigInt.asIntN(32, x.imm >> 16n));
-					const cond = x.imm & 0x100n ? `(${A} == 0) == ${x.imm & 1n ? 0 : 1}` : `aot_cond(&f, ${x.imm & 0xffn})`;
+					const cond = x.imm & 0x100n ? `(${A} == 0) == ${x.imm & 1n ? 0 : 1}` : `aot_lcond(&f, ${x.imm & 0xffn})`;
 					body.push(`\tif (${cond}) ${leave(b.pc, to, i)}`);
 					break;
 				}
 				case 'JMP': {
-					// a jump to a constant is an edge like a branch's (the slots form follows it without the switch)
+					// a jump to a constant is an edge like a branch's, without the switch (the slots form follows its own plan)
 					const k = constJump(b);
-					const to = k !== undefined && calls.has(k) ? k : slotted ? plan?.sym[j]?.exits.find((e) => e.i === i)?.to : undefined;
+					const to = k !== undefined && (calls.has(k) || (!slotted && index.has(k))) ? k : slotted ? plan?.sym[j]?.exits.find((e) => e.i === i)?.to : undefined;
 					if (to !== undefined && to !== null) body.push(`\t${leave(b.pc, to, i)}`);
 					else body.push(`\tpc = ${B}; if (AOT_CONTINUE(1, pc <= ${hex(b.pc)})) goto dispatch; goto out;`);
 					break;
@@ -957,19 +1282,19 @@ order.forEach((region) => {
 					if (precise) body.push(`\t${D} = gfs;`);
 					else body.push(`\t${D} = cpu->fs;`, '\tAOT_COUNT_RDC(AOT_C_FS, 1);');
 					break;
-				case 'X86MD': body.push(`\tif (aot_muldiv(&g0, &g2, &f, ${x.imm}, ${W}, ${B})) ${fault('divide error', 8)}`); break;
+				case 'X86MD': body.push(`\tif (aot_lmuldiv(&g0, &g2, &f,${x.imm}, ${W}, ${B})) ${fault('divide error', 8)}`); break;
 				case 'X86SHD':
 					body.push(
 						`\t{ uint64_t m = aot_mask(${W}), v = ${A} & m, in = ${B} & m, n = ${C}, o, cf;`,
 						`\t  if (n) { ${x.imm === 0n ? `o = n == ${8 * W} ? in : ((v << n) | (in >> (${8 * W} - n))) & m; cf = (v >> (${8 * W} - n)) & 1;` : `o = ((v >> n) | (in << (${8 * W} - n))) & m; cf = (v >> (n - 1)) & 1;`}`,
-						`\t    ${D} = o; aot_flags(&f, KB_F_LOGIC, o, o, o, ${W}); f.c = (int) cf; } }`
+						`\t    ${D} = o; aot_lflags(&f, KB_F_LOGIC, o, o, o, ${W}); f.c = (int) cf; } }`
 					);
 					break;
 				case 'X86FLAGS':
 					if (x.imm === 0n)
-						body.push(`\t${D} = 0x202 | (uint64_t) f.c | ((uint64_t) f.p << 2) | ((uint64_t) f.z << 6) | ((uint64_t) f.n << 7) | ((uint64_t) df << 10) | ((uint64_t) f.v << 11);`);
+						body.push(`\t${D} = 0x202 | (uint64_t) f.c | ((uint64_t) AOT_LP(f) << 2) | ((uint64_t) AOT_LZ(f) << 6) | ((uint64_t) AOT_LN(f) << 7) | ((uint64_t) df << 10) | ((uint64_t) f.v << 11);`);
 					else if (x.imm === 1n)
-						body.push(`\t{ uint64_t v = ${A}; f.c = (int) (v & 1); f.p = (int) ((v >> 2) & 1); f.z = (int) ((v >> 6) & 1); f.n = (int) ((v >> 7) & 1); f.v = (int) ((v >> 11) & 1); df = (int) ((v >> 10) & 1); }`);
+						body.push(`\t{ uint64_t v = ${A}; f = AOT_LF((int) ((v >> 7) & 1), (int) ((v >> 6) & 1), (int) (v & 1), (int) ((v >> 11) & 1), (int) ((v >> 2) & 1)); df = (int) ((v >> 10) & 1); }`);
 					else body.push(`\t${['f.c = !f.c;', 'f.c = 0;', 'f.c = 1;', 'df = 0;'][Number(x.imm) - 2] ?? 'df = 1;'}`);
 					break;
 				case 'SSE':
@@ -998,24 +1323,37 @@ order.forEach((region) => {
 					reload(cat);
 					break;
 				}
-				case 'X86STR':
+				case 'X86STR': {
+					// one element, or a rep of none or one, goes through kb_load's and kb_store's caches here; a miss, a longer
+					// rep or a fault calls string from the same state. LIFT_MUTATE=strcall calls it for every one
+					// a register the region holds nowhere else is read where string reads it
+					const sr = (r: number) => (regList.includes(r) ? `g${r}` : `cpu->r[${r}]`);
+					const step = `df ? (uint64_t) -${W} : ${W}u`;
+					const one = `aot_str1(cpu, ${x.imm}, ${W}, ${sr(6)}, ${sr(7)}, ${x.imm ? sr(0) : '0'})`;
+					const done = [`${sr(7)} += ${step};`, ...(x.imm ? [] : [`${sr(6)} += ${step};`]), ...(x.c ? [`${sr(1)} = 0;`] : []), 'AOT_STAT(str_in, 1);'].join(' ');
+					const inline = mutate === 'strcall' ? [] : [x.c ? `\tif (!${sr(1)}) AOT_STAT(str_in, 1); else if (${sr(1)} == 1 && ${one}) { ${done} } else { AOT_STAT(str_call, 1);` : `\tif (${one}) { ${done} } else { AOT_STAT(str_call, 1);`];
+					const close = inline.length ? ['\t}'] : [];
 					if (precise) {
 						const t = touches(x);
 						const known = sm && V.size && !x.c && regList.includes(7);
 						if (known) body.push(`\tuint64_t sva${i} = g7;`);
+						body.push(...inline);
 						spillTouch(t, 'AOT_C_STR');
 						body.push(`\tkb_aot_string(cpu, ${x.imm}, ${W}, ${x.c});`);
 						reloadTouch(t, 'AOT_C_STR');
-						body.push(`\tif (cpu->fault) { cpu->ipc = ${hex(ipc)}; pc = ${hex(b.pc)}; goto out; }`);
+						body.push(`\tif (cpu->fault) { cpu->ipc = ${hex(ipc)}; pc = ${hex(b.pc)}; goto out; }`, ...close);
 						// rep movs and stos write a range: read every slot again; a single one is checked by its address
 						if (known) after = refresh(`sva${i}`, W);
 						else if (sm && V.size && mutate !== 'noguard') after = [`\t{ ${[...V].map(slotLoad).join(' ')} AOT_COUNT_CAT(AOT_C_FIX, 1, ${V.size}); }`];
 						break;
 					}
+					body.push(...inline);
 					spill([], 'AOT_C_STR');
 					body.push(`\tkb_aot_string(cpu, ${x.imm}, ${W}, ${x.c});`, `\tif (cpu->fault) { cpu->ipc = ${hex(ipc)}; return ${hex(b.pc)}; }`);
 					reload('AOT_C_STR');
+					body.push(...close);
 					break;
+				}
 				case 'SYSCALL':
 					// a syscall that ends the block leaves the region; one in the middle would have to check the epoch
 					if (opt.epochs && i !== b.ins.length - 1) throw new Error(`--epochs: syscall inside block ${b.pc.toString(16)}`);
@@ -1094,12 +1432,14 @@ order.forEach((region) => {
 		});
 		return [
 			`K${j}_${to.toString(16)}: {`,
-			`\tstruct ${C.name}_io io = {${C.regList.map((r) => `.g${r} = g${r}`).join(', ')}, .n = f.n, .z = f.z, .c = f.c, .v = f.v, .p = f.p, .df = df, ${opt.epochs ? '.ep = ep' : '.gen = gen'}${precise ? ', .gfs = gfs' : ''}};`,
+			`\tstruct ${C.name}_io io = {${C.regList.map((r) => `.g${r} = g${r}`).join(', ')}${C.regList.length ? ', ' : ''}.f = f, .df = df,${opt.epochs ? '.ep = ep' : '.gen = gen'}${precise ? ', .gfs = gfs' : ''}${both ? ', .am = am' : ''}};`,
 			'\tAOT_COUNT_CAT(AOT_C_CALL, 0, 1);',
 			`\tpc = ${C.name}${form}_go(cpu, ${hex(to)}, &io);`,
 			...(mutate === 'noreturn' ? [] : C.regList.map((r) => `\tg${r} = io.g${r};`)),
-			`\tf.n = io.n; f.z = io.z; f.c = io.c; f.v = io.v; f.p = io.p; df = io.df;${opt.epochs ? '' : ' gen = io.gen;'}`,
+			`\tf = io.f; df = io.df;${opt.epochs ? '' : ' gen = io.gen;'}`,
 			...(precise ? ['\tgfs = io.gfs;'] : []),
+			// this region may hold the block the callee faulted in, which must not run again from its start
+			'\tif (__builtin_expect(cpu->fault != NULL, 0)) goto out;',
 			...resume,
 			'\tif (AOT_CONTINUE(1, 1)) goto dispatch;',
 			'\tgoto out;',
@@ -1137,20 +1477,30 @@ order.forEach((region) => {
 	const bodyP = forms.includes(1) ? bodyOf(true) : [];
 	const bodyS = forms.includes(2) ? bodyOf(true, true) : [];
 
+	const chunk = { a: lines.length, i: 0, k: 0, e: 0, runs: [] as string[] };
+	chunks[region] = chunk;
 	chosen.forEach((b, j) => {
 		lines.push(`static const struct kb_ins ${R}_i${j}[] = {`);
 		for (const x of b.ins) lines.push(`\t{${x.op}, ${x.w}, ${x.a}, ${x.b}, ${x.c}, (int64_t) ${hex(x.imm)}},`);
 		lines.push('};');
 		if (b.pcs) lines.push(`static const uint32_t ${R}_p${j}[] = {${b.pcs.map((v) => `${v >>> 0}u`).join(', ')}};`);
-		if (!(mutate === 'cloneskip' && cloned[region]!.has(b.pc))) table.push({ pc: b.pc, next: b.next, target: b.target, n: b.ins.length, region, idx: j, name: `${R}_i${j}`, pcs: b.pcs ? `${R}_p${j}` : 'NULL', copy: cloned[region]!.has(b.pc) });
+		if (!(mutate === 'cloneskip' && cloned[region]!.has(b.pc))) table.push({ pc: b.pc, next: b.next, target: b.target, n: b.ins.length, region, idx: j, name: `${R}_i${j}`, pcs: b.pcs ? `${R}_p${j}` : 'NULL', rank: cloned[region]!.has(b.pc) ? 2 : owner.get(ownerKey(region, b.pc)) === region ? 0 : 1 });
 	});
-	lines.push(`static unsigned char ${R}_ok[${chosen.length}];`, `static struct kb_block* ${R}_blk[${chosen.length}];`);
-	if (opt.windows) lines.push(`static struct kb_ic ${R}_win[${Math.max(1, windowCount)}];`);
+	chunk.i = lines.length;
+	lines.push(`${SH} unsigned char ${R}_ok[${chosen.length}];`, `${SH} struct kb_block* ${R}_blk[${chosen.length}];`);
+	chunk.k = lines.length;
+	// a callee that is not emitted yet (calls both ways) is declared first
+	for (const c of new Set(calls.values()))
+		if (!emitted.has(c)) {
+			if (!ioDone.has(c)) lines.push(...ioStruct(c));
+			lines.push(`${SH} unsigned char r${c}_ok[${picked[c]!.chosen.length}];`, ...tagsOf(c).map((t) => `static __attribute__((noinline)) uint64_t r${c}${t}_go(struct kb_cpu* cpu, uint64_t pc, struct r${c}_io* io);`), '');
+		}
+	if (opt.windows) lines.push(`static struct kb_ic ${R}_win[${Math.max(1, windowCount)}];`, `static uint64_t ${R}_wl[${Math.max(1, windowCount)}];`);
 	if (plan) lines.push(`static struct kb_ic ${R}_fw[${plan.wins.length}];`);
 	if (opt.epochs) {
 		// zeroed windows hold no span, so they miss; a block's caches go back to the interpreter's cold value
 		lines.push(`static uint32_t ${R}_ep, ${R}_mg;`, `static void ${R}_cold(void) {`);
-		if (opt.windows) lines.push(`\tmemset(${R}_win, 0, sizeof ${R}_win);`);
+		if (opt.windows) lines.push(`\tmemset(${R}_win, 0, sizeof ${R}_win);`, `\tmemset(${R}_wl, 0, sizeof ${R}_wl);`);
 		if (plan) lines.push(`\tmemset(${R}_fw, 0, sizeof ${R}_fw);`);
 		lines.push(
 			`\tfor (int j = 0; j < ${chosen.length}; j++)`,
@@ -1159,10 +1509,16 @@ order.forEach((region) => {
 		);
 	}
 	lines.push('');
+	// LIFT_MUTATE=pcswitch keeps the switch on the pc (exact; the arm the hash is measured against)
+	const hash = mutate === 'pcswitch' ? undefined : dispatchHash(chosen.map((b) => b.pc));
+	if (hash) {
+		const hs = new Array<number>(1 << hash.bits).fill(0);
+		hash.slots.forEach((s, j) => (hs[s] = j + 1));
+		lines.push(`static const uint16_t ${R}_hs[${hs.length}] = {${hs.join(',')}};`, '');
+	}
 
 	const inner = called.has(region);
-	if (inner)
-		lines.push(`struct ${R}_io {`, ...regList.map((r) => `\tuint64_t g${r};`), '\tint n, z, c, v, p, df;', opt.epochs ? '\tuint32_t ep;' : '\tuint32_t gen;', '\tuint64_t gfs;', '};', '');
+	if (inner && !ioDone.has(region)) lines.push(...ioStruct(region));
 	const fn = (precise: boolean, text: string[], slotted = false) => {
 		const tag = only !== undefined ? '' : slotted ? 's' : precise ? 'p' : '';
 		// a region that is called directly has a `go` that takes its state from the io struct (or the cpu, when the
@@ -1170,13 +1526,14 @@ order.forEach((region) => {
 		lines.push(
 			inner
 				? `static ${opt.noinline ? '__attribute__((noinline))' : 'inline __attribute__((always_inline))'} uint64_t ${R}${tag}_go(struct kb_cpu* cpu, uint64_t pc, struct ${R}_io* io) {`
-				: `static uint64_t ${R}${tag}_run(struct kb_cpu* cpu, uint64_t pc) {`
+				: `${split ? HID : 'static'} uint64_t ${R}${tag}_run(struct kb_cpu* cpu, uint64_t pc) {`
 		);
+		chunk.runs.push(`${R}${tag}_run`);
 		const from = (io: string, c: string) => (inner ? `io ? ${io} : ${c}` : c);
 		lines.push(...regList.map((r) => `\tuint64_t g${r} = ${from(`io->g${r}`, `cpu->r[${r}]`)};`));
 		lines.push(
 			'\tuint64_t sink = 0;',
-			inner ? '\tstruct aot_fl f = io ? (struct aot_fl) {io->n, io->z, io->c, io->v, io->p} : (struct aot_fl) {cpu->n, cpu->z, cpu->c, cpu->v, cpu->p};' : '\tstruct aot_fl f = {cpu->n, cpu->z, cpu->c, cpu->v, cpu->p};',
+			`\tstruct aot_lf f = ${from('io->f', 'AOT_LF(cpu->n, cpu->z, cpu->c, cpu->v, cpu->p)')};`,
 			'\tuint8_t* gh[8];',
 			'\tuint64_t gva[8];',
 			'\t(void) gh;',
@@ -1184,7 +1541,9 @@ order.forEach((region) => {
 			`\tint df = ${from('io->df', 'cpu->df')};`,
 			...(opt.epochs ? [`\tuint32_t ep = ${from('io->ep', 'kb_epoch')};`] : [`\tuint32_t gen = ${from('io->gen', 'cpu->mapgen')};`, '\tint fuel = KB_POLL_FUEL;']),
 			'\t(void) sink;',
-			...(opt.epochs ? [] : ['\t(void) fuel;'])
+			...(opt.epochs ? [] : ['\t(void) fuel;']),
+			...(both ? [`\tuint32_t am = ${inner ? `(io ? io->am : 0) | ${u32(bit(region))}` : u32(bit(region))};`, '\t(void) am;'] : []),
+			...(!slotted && carriers.length ? [`\tuint8_t *${carriers.join(' = 0, *')} = 0;`] : [])
 		);
 		if (bindFile && !opt.bindconst)
 			flat.forEach((_, k) => lines.push(`\tuint64_t flo${k} = aot_flat[${k}][0], fsp${k} = aot_flat[${k}][1];`, `\tuint8_t* fh${k} = AOT_HOST(flo${k});`, `\t(void) flo${k}; (void) fsp${k}; (void) fh${k};`));
@@ -1199,33 +1558,37 @@ order.forEach((region) => {
 			);
 		// the region's caches are checked against the mapping generation when kb_epoch has moved since the last entry
 		// LIFT_MUTATE=noepoch never makes them cold, so a cache from before a remap is trusted
-		if (opt.epochs && mutate !== 'noepoch') lines.push('\tAOT_STAT(ep_in, 1);', `\tif (__builtin_expect(${R}_ep != ep, 0)) { AOT_STAT(ep_slow, 1); if (${R}_mg != cpu->mapgen) { ${R}_cold(); ${R}_mg = cpu->mapgen; }${flat.length && flatFile ? ' aot_flat_sync(cpu);' : ''} ${R}_ep = ep; }`);
-		// --flat: the table is current once the slow path above has run, so the bounds are read after it
-		if (flatFile)
-			flat.forEach((_, k) => lines.push(`\tuint64_t flo${k} = aot_flat[${k}].lo, fsp${k} = aot_flat[${k}].lim;`, `\tuint8_t* fh${k} = aot_flat[${k}].host;`, `\t(void) flo${k}; (void) fsp${k}; (void) fh${k};`));
+		if (opt.epochs && mutate !== 'noepoch') lines.push('\tAOT_STAT(ep_in, 1);', `\tif (__builtin_expect(${R}_ep != ep, 0)) { AOT_STAT(ep_slow, 1); if (${R}_mg != cpu->mapgen) { ${R}_cold(); ${R}_mg = cpu->mapgen; }${flat.length && flatHere ? ' aot_flat_sync(cpu);' : ''} ${R}_ep = ep; }`);
 		if (precise) lines.push(`\tuint64_t gfs = ${from('io->gfs', 'cpu->fs')};`, '\t(void) gfs;');
 		if (slotted) {
 			lines.push('\tuint64_t fb = 0, fl = 0;', '\tuint8_t* wf = NULL;', '\t(void) fb;', '\t(void) fl;', '\t(void) wf;');
 			for (const s of plan!.slots) lines.push(`\tuint64_t s${s.id} = 0;`, `\t(void) s${s.id};`);
 		}
 		const entry = `AOT_COUNT_RDC(AOT_C_REGION, ${regList.length + 7 + (precise ? 1 : 0) - (opt.epochs ? 1 : 0)});`;
-		lines.push(inner ? `\tif (!io) ${entry}` : `\t${entry}`, '\tgoto dispatch;', 'dispatch:', '\tswitch (pc) {');
 		const into = (j: number) => (opt.loops && loopData(!!slotted).chain[j]!.length ? 'L' : '');
-		chosen.forEach((b, j) => lines.push(`\t\tcase ${hex(b.pc)}: if (${R}_ok[${j}]) goto ${into(j)}${slotted && plan!.promoted[j] ? 'E' : 'B'}${j}; goto out;`));
+		const goB = (j: number) => `goto ${into(j)}${slotted && plan!.promoted[j] ? 'E' : 'B'}${j}; goto out;`;
+		lines.push(
+			inner ? `\tif (!io) ${entry}` : `\t${entry}`,
+			'\tgoto dispatch;',
+			'dispatch:',
+			hash ? `\tswitch (${R}_hs[((uint32_t) pc * ${hash.k}u) >> ${32 - hash.bits}]) {` : '\tswitch (pc) {'
+		);
+		if (hash) chosen.forEach((b, j) => lines.push(`\t\tcase ${j + 1}: if (pc == ${hex(b.pc)} && ${R}_ok[${j}]) ${goB(j)}`));
+		else chosen.forEach((b, j) => lines.push(`\t\tcase ${hex(b.pc)}: if (${R}_ok[${j}]) ${goB(j)}`));
 		lines.push('\t\tdefault: goto out;', '\t}');
 		for (const t of text) lines.push(t);
 		const cpuOut = [
 			`AOT_COUNT_WRC(AOT_C_REGION, ${regList.length + 6});`,
-			'AOT_COUNT_EXIT(pc);',
+			`AOT_COUNT_EXIT(pc, ${region});`,
 			...regList.map((r) => `cpu->r[${r}] = g${r};`),
-			'cpu->n = f.n; cpu->z = f.z; cpu->c = f.c; cpu->v = f.v; cpu->p = f.p; cpu->df = df;'
+			`${FL_OUT} cpu->df = df;`
 		];
 		lines.push('out:');
 		if (inner)
 			lines.push(
 				'\tif (io) {',
 				...regList.map((r) => `\t\tio->g${r} = g${r};`),
-				'\t\tio->n = f.n; io->z = f.z; io->c = f.c; io->v = f.v; io->p = f.p; io->df = df;' + (opt.epochs ? '' : ' io->gen = gen;'),
+				'\t\tio->f = f; io->df = df;' +(opt.epochs ? '' : ' io->gen = gen;'),
 				...(precise ? ['\t\tio->gfs = gfs;'] : []),
 				'\t} else {',
 				...cpuOut.map((l) => `\t\t${l}`),
@@ -1233,14 +1596,14 @@ order.forEach((region) => {
 			);
 		else lines.push(...cpuOut.map((l) => `\t${l}`));
 		lines.push('\treturn pc;', '}');
-		if (inner) lines.push(`static uint64_t ${R}${tag}_run(struct kb_cpu* cpu, uint64_t pc) {`, `\treturn ${R}${tag}_go(cpu, pc, NULL);`, '}');
+		if (inner) lines.push(`${split ? HID : 'static'} uint64_t ${R}${tag}_run(struct kb_cpu* cpu, uint64_t pc) {`, `\treturn ${R}${tag}_go(cpu, pc, NULL);`, '}');
 		lines.push('');
 	};
 	if (forms.includes(0)) fn(false, body);
 	if (forms.includes(1)) fn(true, bodyP);
 	regionSlotted[region] = !!plan;
 	if (forms.includes(2)) fn(true, bodyS, true);
-	info[region] = { name: R, regList, index, slotted: !!plan };
+	emitted.add(region);
 	const memOps = chosen.reduce((n, b) => n + b.ins.filter((x) => ['LD', 'LDS', 'ST'].includes(opName(x.op))).length, 0);
 	const hitsOf = opt.windows ? chosen.map((b) => [...windowsOf(b).hits.values()]) : [];
 	const windowed = hitsOf.reduce((n, h) => n + h.length, 0);
@@ -1254,10 +1617,12 @@ order.forEach((region) => {
 			console.error(`${R}: ${nest.loops.length} loops, ${ld.byLoop.size} with windows, ${ld.wins.length} loop windows${two ? ` (${two} of two pieces)` : ''}, ${through} loads and stores through them${s ? ' (slots form)' : ''}`);
 		}
 	console.error(`${R}: ${regList.length} region registers, ${twins.size} blocks with windows, ${windowCount} windows`);
+	chunk.e = lines.length;
 });
 
-// a pc in two regions lists the region that owns it first (a copy last), the one an entry runs
-table.sort((a, b) => (a.pc < b.pc ? -1 : a.pc > b.pc ? 1 : Number(a.copy) - Number(b.copy)));
+// a pc in two regions lists the region that owns it first (a copy last), the one an entry runs; the attach marks every
+// region that holds the block, so a region that reaches it goes on in its own copy instead of leaving to the owner
+table.sort((a, b) => (a.pc < b.pc ? -1 : a.pc > b.pc ? 1 : a.rank - b.rank));
 lines.push(
 	'static const struct aot_entry aot_table[] = {',
 	...table.map((e) => `\t{${hex(e.pc)}, ${hex(e.next)}, ${hex(e.target)}, ${e.n}, ${e.region}, ${e.idx}, ${e.name}, ${e.pcs}},`),
@@ -1297,7 +1662,7 @@ lines.push(
 	'\t\tif (e->pcs && b->pcs && memcmp(e->pcs, b->pcs, (size_t) e->n * sizeof *e->pcs)) continue;',
 	'\t\taot_ok[e->region][e->idx] = 1;',
 	'\t\taot_blk[e->region][e->idx] = b;',
-	`\t\t${cloneStat.tails ? 'if (!b->aot) ' : ''}${
+	`\t\tif (!b->aot) ${
 		oneForm
 			? 'b->aot = aot_run[e->region];'
 			: opt.slots
@@ -1306,9 +1671,41 @@ lines.push(
 				? 'b->aot = aot_regs() ? aot_runp[e->region] : aot_run[e->region];'
 				: 'b->aot = aot_run[e->region];'
 	}`,
-	...(cloneStat.tails ? [] : ['\t\treturn;']),
 	'\t}',
 	'}'
 );
-writeFileSync(out, `${lines.join('\n')}\n`);
-console.error(`wrote ${out}: ${table.length} blocks in ${regionNames.length} regions, ${irIns} IR ops (${irIns * 16} bytes), ${windowsDone + windowCount} windows`);
+const written = [out];
+if (!split) writeFileSync(out, `${lines.join('\n')}\n`);
+else {
+	// regions that call each other share a file (a callee's go is inlined); the largest group first into the smallest file
+	const up = picked.map((_, r) => r);
+	const root = (r: number): number => (up[r] === r ? r : (up[r] = root(up[r]!)));
+	calleesOf.forEach((m, r) => m.forEach((c) => (up[root(r)] = root(c))));
+	const groups = new Map<number, number[]>();
+	for (const r of order) (groups.get(root(r)) ?? groups.set(root(r), []).get(root(r))!).push(r);
+	const size = (c: (typeof chunks)[number]) => lines.slice(c.k, c.e).reduce((s, l) => s + l.length + 1, 0);
+	const bins = [...Array(Math.min(parts, groups.size))].map(() => ({ size: 0, regions: [] as number[] }));
+	for (const g of [...groups.values()].map((rs) => ({ rs, s: rs.reduce((n, r) => n + size(chunks[r]!), 0) })).sort((x, y) => y.s - x.s || x.rs[0]! - y.rs[0]!)) {
+		const b = bins.reduce((m, x) => (x.size < m.size ? x : m));
+		b.size += g.s;
+		b.regions.push(...g.rs);
+	}
+	const head = lines.slice(0, prelude);
+	// concat, not a spread: a region is more lines than a call takes arguments
+	let main = ['#define AOT_MAIN 1', ...head];
+	for (const r of order) {
+		const c = chunks[r]!;
+		main = main.concat(lines.slice(c.a, c.k), c.runs.map((n) => `${HID} uint64_t ${n}(struct kb_cpu* cpu, uint64_t pc);`), ['']);
+	}
+	main = main.concat(lines.slice(chunks.reduce((m, c) => Math.max(m, c.e), prelude)));
+	writeFileSync(out, `${main.join('\n')}\n`);
+	bins.forEach((b, k) => {
+		const file = out.replace(/(\.c)?$/, `-p${k + 1}.c`);
+		let text = ['#define AOT_PART 1', ...head];
+		// in emission order, so a callee comes before its callers
+		for (const r of order.filter((x) => b.regions.includes(x))) text = text.concat(lines.slice(chunks[r]!.i, chunks[r]!.e));
+		writeFileSync(file, `${text.join('\n')}\n`);
+		written.push(file);
+	});
+}
+console.error(`wrote ${written.join(' ')}: ${table.length} blocks in ${regionNames.length} regions, ${irIns} IR ops (${irIns * 16} bytes), ${windowsDone + windowCount} windows`);

@@ -43,8 +43,178 @@ function lift(args: string[], env: Record<string, string> = {}, end = 'JMP') {
 		{ env: { ...process.env, ...env }, encoding: 'utf8' }
 	);
 	expect(run.status).toBe(0);
-	return { c: readFileSync(out, 'utf8'), stderr: run.stderr };
+	return { c: readFileSync(out, 'utf8'), stderr: run.stderr, out };
 }
+
+describe('lift --parts', () => {
+	it('writes the regions into files of their own, regions that call each other into one', () => {
+		const one = lift([]).c;
+		const { c, out, stderr } = lift(['--parts=2', '--epochs']);
+		const parts = [1, 2].map((k) => readFileSync(out.replace(/\.c$/, `-p${k}.c`), 'utf8'));
+		expect(stderr).toMatch(/wrote \S+out\.c \S+out-p1\.c \S+out-p2\.c:/);
+		expect(c).toMatch(/^#define AOT_MAIN 1\n#define AOT_EPOCHS 1\n/);
+		expect(c).toContain('static const struct kb_ins r0_i0[] = {');
+		expect(c).toContain('AOT_SHARED unsigned char r0_ok[1];');
+		expect(c).toContain(
+			'__attribute__((visibility("hidden"))) uint64_t r1p_run(struct kb_cpu* cpu, uint64_t pc);'
+		);
+		expect(c).toContain('static const struct aot_entry aot_table[] = {');
+		expect(c).not.toContain('r0p_run(struct kb_cpu* cpu, uint64_t pc) {');
+		for (const p of parts) {
+			expect(p).toMatch(/^#define AOT_PART 1\n#define AOT_EPOCHS 1\n/);
+			expect(p).not.toContain('aot_table');
+			expect(p).not.toContain('_i0[] = {');
+		}
+		expect(
+			parts.filter((p) =>
+				p.includes(
+					'__attribute__((visibility("hidden"))) uint64_t r0p_run(struct kb_cpu* cpu, uint64_t pc) {'
+				)
+			)
+		).toHaveLength(1);
+		expect(one).not.toMatch(/AOT_SHARED|AOT_MAIN|visibility/);
+		expect(one).toContain('static uint64_t r0p_run(struct kb_cpu* cpu, uint64_t pc) {');
+		// a region and the one it calls stay together
+		const calls = lift(['--parts=2', '--calls']);
+		expect(calls.stderr).toMatch(/wrote \S+out\.c \S+out-p1\.c:/);
+		expect(readFileSync(calls.out.replace(/\.c$/, '-p1.c'), 'utf8')).toContain(
+			'pc = r1p_go(cpu, 0x2000ull, &io);'
+		);
+		const cc = spawnSync('clang', [
+			'-fsyntax-only',
+			'-std=c11',
+			'-D_DEFAULT_SOURCE',
+			'-D_DARWIN_C_SOURCE',
+			'-DKB_AOT',
+			'-DKB_COUNT',
+			'-DKB_EPOCH=1',
+			'-Isrc/gmux/katybug',
+			out,
+			...[1, 2].map((k) => out.replace(/\.c$/, `-p${k}.c`))
+		]);
+		expect(cc.stderr.toString()).toBe('');
+		expect(cc.status).toBe(0);
+	});
+});
+
+describe('lift --cap', () => {
+	// six blocks of two ops falling into each other, then a branch back from the fourth to the second
+	const chain = () =>
+		[
+			'arch 0',
+			...[0, 1, 2, 3, 4, 5].flatMap((k) => [
+				`block ${(0x1000 + k * 0x10).toString(16)} ${(0x1010 + k * 0x10).toString(16)} ${k === 3 ? '1010' : '0'} 2 9`,
+				`${op.ADD} 8 1 1 2 0`,
+				k === 3 ? `${op.BR} 8 0 0 0 0` : `${op.ADD} 8 3 3 4 0`
+			]),
+			''
+		].join('\n');
+	function liftChain(args: string[]) {
+		const dir = mkdtempSync(join(tmpdir(), 'lift-'));
+		const hot = join(dir, 'd.hot');
+		writeFileSync(hot, chain());
+		const out = join(dir, 'out.c');
+		const run = spawnSync(
+			process.execPath,
+			[
+				'--no-warnings',
+				'--experimental-strip-types',
+				'experiments/aot-oracle/scripts/lift.ts',
+				'--temps',
+				'--windows',
+				'--epochs',
+				...args,
+				out,
+				'1',
+				`${hot}@0x1000-0x1060`
+			],
+			{ encoding: 'utf8' }
+		);
+		expect(run.stderr).not.toMatch(/Error/);
+		expect(run.status).toBe(0);
+		return { c: readFileSync(out, 'utf8'), stderr: run.stderr, out };
+	}
+
+	it('leaves a region under the cap whole, and the output as it was', () => {
+		const none = liftChain([]);
+		const roomy = liftChain(['--cap=12']);
+		expect(roomy.stderr).not.toContain('--cap=');
+		expect(roomy.stderr).toContain('wrote');
+		expect(roomy.c).toBe(none.c);
+		expect(none.c).toContain('static unsigned char* const aot_ok[] = {r0_ok};');
+	});
+
+	it('cuts a region over the cap into regions of at most that many ops, in code order', () => {
+		const { c, stderr } = liftChain(['--cap=4']);
+		expect(stderr).toMatch(
+			/--cap=4: a region of 12 IR ops \(6 blocks\) cut into 3 of 4 4 4 ops/
+		);
+		expect(stderr).toContain('6 blocks in 3 regions');
+		expect(c).toContain('{r0_run, r1_run, r2_run}');
+		for (const [r, pcs] of [
+			[0, ['0x1000', '0x1010']],
+			[1, ['0x1020', '0x1030']],
+			[2, ['0x1040', '0x1050']]
+		] as const)
+			for (const pc of pcs)
+				expect(c).toContain(
+					`{${pc}ull, ${(BigInt(pc) + 0x10n).toString(16).replace(/^/, '0x')}ull, `
+				);
+		expect(c).toMatch(/aot_n\[\] = \{2, 2, 2\}/);
+	});
+
+	it('calls between the pieces when the regions may call each other, and every file compiles', () => {
+		const { c, out, stderr } = liftChain(['--cap=4', '--calls', '--noinline', '--parts=3']);
+		expect(stderr).toMatch(/cut into 3 of/);
+		expect(c).toContain('AOT_MAIN');
+		const files = [
+			out,
+			...[1, 2, 3].flatMap((k) =>
+				stderr.includes(`out-p${k}.c`) ? [out.replace(/\.c$/, `-p${k}.c`)] : []
+			)
+		];
+		const cc = spawnSync('clang', [
+			'-fsyntax-only',
+			'-std=c11',
+			'-D_DEFAULT_SOURCE',
+			'-D_DARWIN_C_SOURCE',
+			'-DKB_AOT',
+			'-DKB_EPOCH=1',
+			'-Isrc/gmux/katybug',
+			...files
+		]);
+		expect(cc.stderr.toString()).toBe('');
+		expect(cc.status).toBe(0);
+	});
+
+	it('keeps each block whole under a cap below one block, the last one too', () => {
+		expect(liftChain(['--cap=1']).stderr).toContain('cut into 6 of 2 2 2 2 2 2 ops');
+	});
+
+	it('cuts where the fewest runs cross, not at the middle', () => {
+		// the fourth block branches back to the second and falls on to the fifth, each edge with half its runs; the middle cut
+		// would split the loop, the one after the fourth block crosses half of that block's runs
+		const { stderr } = liftChain(['--cap=8']);
+		expect(stderr).toContain('cut into 2 of 8 4 ops, 5 of 54 block runs cross a cut');
+	});
+
+	it('refuses a cap that is not a count', () => {
+		const run = spawnSync(
+			process.execPath,
+			[
+				'--no-warnings',
+				'--experimental-strip-types',
+				'experiments/aot-oracle/scripts/lift.ts',
+				'--cap=x',
+				'/tmp/none.c',
+				'1'
+			],
+			{ encoding: 'utf8' }
+		);
+		expect(run.status).not.toBe(0);
+		expect(run.stderr).toContain('--cap takes a count');
+	});
+});
 
 describe('lift --calls', () => {
 	it('leaves a region at an edge into another region by default', () => {
@@ -81,6 +251,16 @@ describe('lift --calls', () => {
 
 	it('does not call into a region that has a syscall', () => {
 		expect(lift(['--calls'], {}, 'SYSCALL').c).not.toContain('_go(');
+	});
+
+	it('calls a region that has a syscall out of line, whose called frame leaves before the block with it', () => {
+		const { c } = lift(['--calls', '--noinline'], {}, 'SYSCALL');
+		expect(c).toContain('pc = r1p_go(cpu, 0x2000ull, &io);');
+		expect(c).toContain('if (io) { pc = 0x2000ull; goto out; }');
+		expect(c).toContain('kb_syscall(cpu);');
+		expect(
+			lift(['--calls', '--noinline'], { LIFT_MUTATE: 'nosyscalls' }, 'SYSCALL').c
+		).not.toContain('_go(');
 	});
 });
 
@@ -233,7 +413,7 @@ describe('lift --bounds', () => {
 			'1 in windows resolved once per block entry (1 with an index bound)'
 		);
 		// 255 elements of 8 bytes and the last one's width
-		expect(c).toContain('2048u <= q->span');
+		expect(c).toContain('va, 2048u, KB_R)');
 		expect(c).toContain('memcpy(&v, w0 + (');
 		expect(c).toContain('- va0)');
 		expect(c).toContain('AOT_WINCHK(');
@@ -248,8 +428,8 @@ describe('lift --bounds', () => {
 	});
 
 	it('moves the end of the window under the mutants', () => {
-		expect(run(['--bounds'], { LIFT_MUTATE: 'shortwindow' }).c).toContain('2040u <= q->span');
-		expect(run(['--bounds'], { LIFT_MUTATE: 'longwindow' }).c).toContain('2056u <= q->span');
+		expect(run(['--bounds'], { LIFT_MUTATE: 'shortwindow' }).c).toContain('va, 2040u, KB_R)');
+		expect(run(['--bounds'], { LIFT_MUTATE: 'longwindow' }).c).toContain('va, 2056u, KB_R)');
 	});
 });
 
@@ -296,7 +476,7 @@ describe('lift --bounds=two', () => {
 
 	it('resolves one piece for a window that is a piece wide, which fails from an unaligned base', () => {
 		const { c } = liftDump(wide, [...base, '--bounds']);
-		expect(c).toContain('65536u <= q->span');
+		expect(c).toContain('va, 65536u, KB_R)');
 		expect(c).not.toContain('aot_open2');
 	});
 
@@ -484,7 +664,7 @@ describe('lift --flags and --identity', () => {
 				...args,
 				out,
 				'1',
-				`${hot}@${region}`
+				region.startsWith('#') ? `${hot}${region}` : `${hot}@${region}`
 			],
 			{ env: { ...process.env, ...env }, encoding: 'utf8' }
 		);
@@ -496,7 +676,7 @@ describe('lift --flags and --identity', () => {
 	}
 	// the checked copy of a block (S<n>) repeats the fast one
 	const kinds = (c: string) =>
-		[...c.split(/^S0: \{/m)[0]!.matchAll(/aot_flags\(&f, (\d+),/g)].map((m) => Number(m[1]));
+		[...c.split(/^S0: \{/m)[0]!.matchAll(/aot_lflags\(&f, (\d+),/g)].map((m) => Number(m[1]));
 
 	// A computes flags and falls into C, which is in the dump but outside the region
 	const into = (a: B[3], c: B[3]): B[] => [
@@ -688,7 +868,7 @@ describe('lift --flags and --identity', () => {
 		);
 		const plain = build(blocks, '0x1000-0x2000', []).c;
 		expect(plain).not.toContain('AOT_HOST');
-		expect(plain).toContain('kb_host_ic_at');
+		expect(plain).toContain('aot_win_at');
 		const { c } = build(blocks, '0x1000-0x2000', ['--identity']);
 		expect(c.match(/AOT_HOST\(/g)).toHaveLength(2);
 		expect(c).not.toMatch(/kb_load_ic|kb_store_ic|kb_host_ic/);
@@ -807,13 +987,15 @@ describe('lift --flags and --identity', () => {
 		expect(ok.c).toMatch(
 			/\{ AOT_STAT\(ep_slow, 1\);[^}]*\} aot_flat_sync\(cpu\); \w+_ep = ep; \}/
 		);
-		expect(ok.c).toContain('uint64_t flo0 = aot_flat[0].lo, fsp0 = aot_flat[0].lim;');
-		expect(ok.c).toContain('va - flo0 < fsp0');
-		expect(ok.c).toContain('va - flo1 < fsp1');
+		// a site reads the table itself: no copy of the bounds at entry
+		expect(ok.c).not.toMatch(/flo\d|fsp\d/);
+		expect(ok.c).toContain('va - aot_flat[0].lo < aot_flat[0].lim');
+		expect(ok.c).toContain('aot_flat[0].host + (va - aot_flat[0].lo)');
+		expect(ok.c).toContain('va - aot_flat[1].lo < aot_flat[1].lim');
 		expect(ok.c).toContain('aot_flat_mg != cpu->mapgen || !aot_flat_ok');
 		expect(ok.c).toContain('kb_load_ic');
 		expect(ok.c).toContain('kb_store_ic');
-		expect(ok.c).not.toMatch(/<= fsp\d - 8/);
+		expect(ok.c).not.toMatch(/<= aot_flat\[\d\]\.lim - 8/);
 		expect(flat(census('pieces.count', 16, 3)).stderr).toContain(
 			'--flat: 1 checked sites in 1 mappings'
 		);
@@ -830,8 +1012,21 @@ describe('lift --flags and --identity', () => {
 			'__builtin_expect(aot_flat[0].lim == 0 || aot_flat[1].lim == 0 || !aot_flat_ok, 0)'
 		);
 		expect(flat(census('ok.count', 63, 3), { LIFT_MUTATE: 'flatlow32' }).c).toContain(
-			'(uint32_t) (va - flo0) < fsp0'
+			'(uint32_t) (va - aot_flat[0].lo) < aot_flat[0].lim'
 		);
+		// a dump marked noflat keeps its sites on their caches and never makes the table again
+		const off = build(blocks, '#0,noflat@0x1000-0x2000', [
+			'--epochs',
+			`--flat=${census('ok.count', 63, 3)}`
+		]);
+		expect(off.status).toBe(0);
+		expect(off.stderr).toContain('--flat: 2 checked sites in 2 mappings');
+		expect(off.c).not.toContain('aot_flat');
+		expect(off.c).toContain('kb_load_ic');
+		expect(off.c).toContain('kb_store_ic');
+		const twoForms = build(blocks, '#0,1@0x1000-0x2000', []);
+		expect(twoForms.status).not.toBe(0);
+		expect(twoForms.stderr).toContain('a dump takes one form, noflat and prog=<name>');
 		// --flatexit: a table site that misses leaves at its own instruction with no fault set, and has no cache
 		const at = into(
 			[
@@ -849,20 +1044,22 @@ describe('lift --flags and --identity', () => {
 				['--epochs', `--flat=${census('ok.count', 63, 3)}`, '--flatexit'],
 				env
 			);
-		const leaves = exit().c;
-		expect(exit().stderr).toContain('--flat: 2 checked sites in 2 mappings');
+		const left = exit();
+		const leaves = left.c;
+		expect(left.stderr).toContain('--flat: 2 checked sites in 2 mappings');
 		expect(leaves).toContain(
 			'else { AOT_STAT(flat_miss, 1); kb_aot_miss = 1; cpu->ipc = 0x1004ull; pc = 0x1004ull; goto out; }'
 		);
-		expect(leaves).toContain('va - flo0 < fsp0');
-		expect(leaves).toContain('va - flo1 < fsp1');
+		expect(leaves).toContain('va - aot_flat[0].lo < aot_flat[0].lim');
+		expect(leaves).toContain('va - aot_flat[1].lo < aot_flat[1].lim');
 		expect(leaves).not.toMatch(/kb_load_ic|kb_store_ic|AOT_SLOW/);
 		expect(leaves).not.toContain('cpu->fault = ');
 		expect(exit({ LIFT_MUTATE: 'flatblock' }).c).toContain(
 			'cpu->ipc = 0x1004ull; pc = 0x1000ull;'
 		);
-		expect(exit({ LIFT_MUTATE: 'flatplain' }).c).not.toContain('va - flo0 < fsp0');
-		expect(exit({ LIFT_MUTATE: 'flatplain' }).c).toContain('__builtin_expect(1, 1)');
+		const plain = exit({ LIFT_MUTATE: 'flatplain' }).c;
+		expect(plain).not.toContain('va - aot_flat[0].lo < aot_flat[0].lim');
+		expect(plain).toContain('__builtin_expect(1, 1)');
 		expect(
 			build(at, '0x1000-0x2000', [
 				'--epochs',
@@ -895,10 +1092,10 @@ describe('lift --flags and --identity', () => {
 			[['JMP', 0]]
 		);
 		const rw = build(stores, '0x1000-0x2000', []).c;
-		expect(rw).toMatch(/kb_host_ic_at\(cpu, q, va, \d+u, KB_W\)/);
-		expect(rw).not.toMatch(/kb_host_ic_at\([^)]*KB_R\)/);
+		expect(rw).toMatch(/aot_win_at\(cpu, q, &r0_wl\[\d+\], va, \d+u, KB_W\)/);
+		expect(rw).not.toMatch(/aot_win_at\([^)]*KB_R\)/);
 		const loads = build(into([['LD', 0, 1, 2]], [['JMP', 0]]), '0x1000-0x2000', []).c;
-		expect(loads).toMatch(/kb_host_ic_at\(cpu, q, va, \d+u, KB_R\)/);
+		expect(loads).toMatch(/aot_win_at\(cpu, q, &r0_wl\[\d+\], va, \d+u, KB_R\)/);
 		expect(loads).not.toContain('KB_W');
 		const mutant = build(stores, '0x1000-0x2000', [], { LIFT_MUTATE: 'storeread' }).c;
 		expect(mutant).not.toContain('KB_W');
@@ -917,7 +1114,12 @@ describe('lift tables', () => {
 			})
 		};
 	};
-	const run = (flags: string[], specs: string[], texts: string[]) => {
+	const run = (
+		flags: string[],
+		specs: string[],
+		texts: string[],
+		env: Record<string, string> = {}
+	) => {
 		const { dir, paths } = files(texts);
 		const out = join(dir, 'out.c');
 		const r = spawnSync(
@@ -931,7 +1133,7 @@ describe('lift tables', () => {
 				'1',
 				...specs.map((s) => s.replace(/D(\d)/g, (_, k) => paths[Number(k)]!))
 			],
-			{ encoding: 'utf8' }
+			{ env: { ...process.env, ...env }, encoding: 'utf8' }
 		);
 		return {
 			status: r.status,
@@ -1000,6 +1202,234 @@ describe('lift tables', () => {
 		expect(c).toContain('pc = r2p_go(cpu, 0x2000ull, &io);');
 		expect(c).not.toContain('r0p_go(cpu, 0x2000ull');
 	});
+
+	it('lists the owner of a pc first though a region it calls holds the pc too, and attaches both', () => {
+		// A (0x1000) falls into B (0x2000), which falls into C (0x3000); r0 holds A and B, r1 holds B and C
+		const text = [
+			'arch 0',
+			'block 1000 2000 0 1 1',
+			`${op.ADD} 8 1 1 2 0`,
+			'block 2000 3000 0 1 1',
+			`${op.ADD} 8 3 3 4 0`,
+			'block 3000 3001 0 2 1',
+			`${op.ADD} 8 5 5 6 0`,
+			`${op.JMP} 8 0 ${T5} 0 0`,
+			''
+		].join('\n');
+		const { c } = run(
+			['--temps', '--windows', '--regs', '--calls'],
+			['D0@0x1000-0x2001', 'D0@0x2000-0x3001'],
+			[text]
+		);
+		// r1 is emitted first, as r0 calls it
+		expect(c.indexOf('r1p_go(struct kb_cpu* cpu')).toBeLessThan(
+			c.indexOf('r0p_run(struct kb_cpu* cpu')
+		);
+		expect(c).toContain('pc = r1p_go(cpu, 0x3000ull, &io);');
+		const rows = c.split('\n').filter((l) => l.startsWith('\t{0x2000ull,'));
+		expect(rows).toHaveLength(2);
+		expect(rows[0]).toMatch(/, 0, \d+, r0_i\d+,/);
+		expect(rows[1]).toMatch(/, 1, \d+, r1_i\d+,/);
+		expect(c.slice(c.indexOf('void kb_aot_attach'))).not.toContain('return;');
+		// a fault in the callee leaves the caller, which holds the block the callee faulted in
+		expect(c).toContain('if (__builtin_expect(cpu->fault != NULL, 0)) goto out;');
+	});
+
+	it('breaks a cycle between regions on the edge fewer block runs take', () => {
+		// A (0x1000, 1 run) falls into B (0x2000, 100 runs), which branches back to A
+		const text = [
+			'arch 0',
+			'block 1000 2000 0 1 1',
+			`${op.ADD} 8 1 1 2 0`,
+			'block 2000 3000 1000 2 100',
+			`${op.ADD} 8 3 3 4 0`,
+			`${op.BR} 8 0 0 0 0`,
+			''
+		].join('\n');
+		const lifted = (env: Record<string, string> = {}) =>
+			run(
+				['--temps', '--windows', '--regs', '--calls'],
+				['D0@0x1000-0x1001', 'D0@0x2000-0x2001'],
+				[text],
+				env
+			);
+		const cutAt = (runs: number) =>
+			`--calls: 1 edges into another region left to the interpreter to break a cycle between regions, blocks that take them ran ${runs} times`;
+		const weighed = lifted();
+		expect(weighed.stderr).toContain(cutAt(1));
+		expect(weighed.c).toContain('pc = r0p_go(cpu, 0x1000ull, &io);');
+		expect(weighed.c).not.toContain('r1p_go(cpu, 0x2000ull');
+		// the old rule cuts where a walk from the first region closes the cycle
+		const walked = lifted({ LIFT_MUTATE: 'oldcalls' });
+		expect(walked.stderr).toContain(cutAt(100));
+		expect(walked.c).toContain('pc = r1p_go(cpu, 0x2000ull, &io);');
+	});
+
+	it('calls both ways out of line, returning to a region above that holds the block, and the file compiles', () => {
+		const text = [
+			'arch 0',
+			'block 1000 2000 0 1 1',
+			`${op.ADD} 8 1 1 2 0`,
+			'block 2000 3000 1000 2 100',
+			`${op.ADD} 8 3 3 4 0`,
+			`${op.BR} 8 0 0 0 0`,
+			''
+		].join('\n');
+		const lifted = (env: Record<string, string> = {}) =>
+			run(
+				['--temps', '--windows', '--regs', '--calls', '--noinline', '--epochs'],
+				['D0@0x1000-0x1001', 'D0@0x2000-0x2001'],
+				[text],
+				env
+			);
+		const both = lifted();
+		expect(both.stderr).toContain('--calls: 0 edges');
+		expect(both.c).toContain('pc = r0p_go(cpu, 0x1000ull, &io);');
+		expect(both.c).toContain('pc = r1p_go(cpu, 0x2000ull, &io);');
+		// each frame knows the regions above it, and an edge into one of them returns instead of calling
+		expect(both.c).toContain('uint32_t am = (io ? io->am : 0) | 0x1u;');
+		expect(both.c).toContain(', .am = am};');
+		expect(both.c).toMatch(/AOT_CONTINUE\(r1_ok\[0\], 0\) && !\(am & 0x2u\)\) goto K0_2000;/);
+		// the region called before it is emitted is declared first
+		expect(both.c).toMatch(
+			/static __attribute__\(\(noinline\)\) uint64_t r\dp_go\(struct kb_cpu\* cpu, uint64_t pc, struct r\d_io\* io\);/
+		);
+		const dir = mkdtempSync(join(tmpdir(), 'lift-'));
+		const file = join(dir, 'both.c');
+		writeFileSync(file, both.c);
+		const cc = spawnSync('clang', [
+			'-fsyntax-only',
+			'-std=c11',
+			'-D_DEFAULT_SOURCE',
+			'-D_DARWIN_C_SOURCE',
+			'-DKB_AOT',
+			'-DKB_EPOCH=1',
+			'-Isrc/gmux/katybug',
+			file
+		]);
+		expect(cc.stderr.toString()).toBe('');
+		expect(cc.status).toBe(0);
+		expect(lifted({ LIFT_MUTATE: 'onecall' }).stderr).toContain('--calls: 1 edges');
+	});
+
+	it('gives the hottest of more than 32 calling regions a bit each and shares only between the coolest', () => {
+		// 34 one-block regions in a chain, each calling the next, so all of them can be on the stack at once; the last is hottest
+		const pc = (k: number) => ((k + 1) * 0x1000).toString(16);
+		const text = [
+			'arch 0',
+			...Array.from({ length: 34 }, (_, k) => [
+				`block ${pc(k)} ${pc(k + 1)} 0 1 ${k + 1}`,
+				`${op.ADD} 8 1 1 2 0`
+			]).flat(),
+			''
+		].join('\n');
+		const lifted = (env: Record<string, string> = {}) =>
+			run(
+				['--temps', '--windows', '--regs', '--calls', '--noinline', '--epochs'],
+				Array.from(
+					{ length: 34 },
+					(_, k) => `D0@0x${pc(k)}-0x${((k + 1) * 0x1000 + 1).toString(16)}`
+				),
+				[text],
+				env
+			);
+		// the first region is only entered from the interpreter, so it is a _run function with no io
+		const am = (c: string, r: number) =>
+			/uint32_t am = (?:\(io \? io->am : 0\) \| )?(0x[0-9a-f]+u);/.exec(
+				c.slice(
+					c.search(
+						new RegExp(
+							`uint64_t r${r}p_(go|run)\\(struct kb_cpu\\* cpu, uint64_t pc[^;]*\\{`
+						)
+					)
+				)
+			)?.[1];
+		const heat = lifted();
+		expect(heat.stderr).toContain(
+			'--calls: 34 regions call or are called, 2 share a bit with a region they can meet'
+		);
+		expect(am(heat.c, 33)).toBe('0x1u');
+		expect(am(heat.c, 2)).toBe('0x80000000u');
+		expect(am(heat.c, 1)).toBe('0x80000000u');
+		expect(am(heat.c, 0)).toBe('0x40000000u');
+		const mod = lifted({ LIFT_MUTATE: 'modbits' });
+		expect(mod.stderr).not.toContain('regions call or are called');
+		expect(am(mod.c, 33)).toBe('0x2u');
+	});
+
+	it('takes the dumps that share a prog name as one program, as --same-program takes them all', () => {
+		const d0 = [
+			'arch 0',
+			'block 1000 2000 0 1 1',
+			`${op.ADD} 8 1 1 2 0`,
+			'block 2000 3000 0 1 1',
+			`${op.ADD} 8 3 3 4 0`,
+			''
+		];
+		const d1 = [
+			'arch 0',
+			'block 2000 3000 0 1 1',
+			`${op.ADD} 8 3 3 4 0`,
+			'block 3000 3004 2000 2 1',
+			`${op.ADD} 8 5 5 6 0`,
+			`${op.BR} 8 0 0 0 0`,
+			''
+		];
+		const lifted = (prog: string) =>
+			run(
+				['--temps', '--windows', '--regs', '--calls'],
+				[`D0#1${prog}@0x1000-0x2001`, `D1#1${prog}@0x2000-0x3001`],
+				[d0.join('\n'), d1.join('\n')]
+			);
+		const same = lifted(',prog=s');
+		expect(same.status).toBe(0);
+		expect(same.c).toContain('pc = r1_go(cpu, 0x3000ull, &io);');
+		expect(lifted('').c).not.toContain('r1_go(cpu, 0x3000ull');
+		expect(run(['--temps'], ['D0#1,prog=@0x1000-0x2001'], [d0.join('\n')]).stderr).toContain(
+			'a dump takes one form'
+		);
+	});
+
+	it('calls another dump of the same program for a block it does not hold, and never for one it holds', () => {
+		// D0: A (0x1000) falls into B (0x2000); D1: B falls into C (0x3000), which branches back to B
+		const d0 = [
+			'arch 0',
+			'block 1000 2000 0 1 1',
+			`${op.ADD} 8 1 1 2 0`,
+			'block 2000 3000 0 1 1',
+			`${op.ADD} 8 3 3 4 0`,
+			''
+		];
+		const d1 = [
+			'arch 0',
+			'block 2000 3000 0 1 1',
+			`${op.ADD} 8 3 3 4 0`,
+			'block 3000 3004 2000 2 1',
+			`${op.ADD} 8 5 5 6 0`,
+			`${op.BR} 8 0 0 0 0`,
+			''
+		];
+		const lifted = (flags: string[], env: Record<string, string> = {}) =>
+			run(
+				['--temps', '--windows', '--regs', '--calls', ...flags],
+				['D0@0x1000-0x2001', 'D1@0x2000-0x3001'],
+				[d0.join('\n'), d1.join('\n')],
+				env
+			);
+		const same = lifted(['--same-program']);
+		expect(same.c).toContain('pc = r1p_go(cpu, 0x3000ull, &io);');
+		// C's branch back to B is a goto in r1's own copy, so r0 is never called and no cycle is cut
+		expect(same.c).not.toContain('struct r0_io');
+		expect(same.stderr).toContain('--calls: 0 edges');
+		const rows = same.c.split('\n').filter((l) => l.startsWith('\t{0x2000ull,'));
+		expect(rows[0]).toMatch(/, 0, \d+, r0_i\d+,/);
+		expect(rows[1]).toMatch(/, 1, \d+, r1_i\d+,/);
+		expect(lifted(['--same-program'], { LIFT_MUTATE: 'oldcalls' }).stderr).toContain(
+			'--calls: 1 edges'
+		);
+		// without the flag a pc names a block of its own dump only
+		expect(lifted([]).c).not.toContain('r1p_go(cpu, 0x3000ull');
+	});
 });
 
 describe('lift --clone', () => {
@@ -1057,8 +1487,9 @@ describe('lift --clone', () => {
 		expect(stderr).not.toContain('--clone');
 		expect(rows(c)).toHaveLength(1);
 		expect(c).not.toContain('pc == 0x3000ull');
-		expect(c).toContain('\t\treturn;');
-		expect(c).not.toContain('if (!b->aot)');
+		// every region that holds a block is attached, copies or not; the first listed runs the entry
+		expect(c).toContain('if (!b->aot)');
+		expect(c.slice(c.indexOf('void kb_aot_attach'))).not.toContain('return;');
 	});
 
 	it('copies the block the call returns to, and continues there when the callee returns', () => {
@@ -1124,6 +1555,69 @@ describe('lift --clone', () => {
 	});
 });
 
+describe('lift string moves', () => {
+	// rsi, rdi, rcx and rax in locals, then a movsb and a rep stosq; or the two string ops alone
+	const string = [`${op.X86STR} 1 0 0 0 0`, `${op.X86STR} 8 0 0 1 1`];
+	const text = [
+		'arch 0',
+		'block 1000 1004 0 4 5',
+		`${op.ADD} 8 6 6 7 0`,
+		`${op.ADD} 8 1 1 0 0`,
+		...string,
+		''
+	].join('\n');
+	const alone = ['arch 0', 'block 1000 1004 0 2 5', ...string, ''].join('\n');
+	const compiles = (c: string) => {
+		const dir = mkdtempSync(join(tmpdir(), 'lift-'));
+		const file = join(dir, 'str.c');
+		writeFileSync(file, c);
+		const cc = spawnSync('clang', [
+			'-fsyntax-only',
+			'-std=c11',
+			'-D_DEFAULT_SOURCE',
+			'-D_DARWIN_C_SOURCE',
+			'-DKB_AOT',
+			'-DKB_EPOCH=1',
+			'-DKB_COUNT',
+			'-Isrc/gmux/katybug',
+			file
+		]);
+		expect(cc.stderr.toString()).toBe('');
+		expect(cc.status).toBe(0);
+	};
+
+	it('runs one element through the load and store caches, and calls string on a miss or a longer rep', () => {
+		const { c } = liftDump(text, ['--temps', '--windows', '--regs', '--epochs']);
+		const movs =
+			'\tif (aot_str1(cpu, 0, 1, g6, g7, 0)) { g7 += df ? (uint64_t) -1 : 1u; g6 += df ? (uint64_t) -1 : 1u; AOT_STAT(str_in, 1); } else { AOT_STAT(str_call, 1);';
+		const stos =
+			'\tif (!g1) AOT_STAT(str_in, 1); else if (g1 == 1 && aot_str1(cpu, 1, 8, g6, g7, g0)) { g7 += df ? (uint64_t) -8 : 8u; g1 = 0; AOT_STAT(str_in, 1); } else { AOT_STAT(str_call, 1);';
+		// the plain and the precise form, each with string behind the miss
+		expect(c.split(movs)).toHaveLength(3);
+		expect(c.split(stos)).toHaveLength(3);
+		expect(c).toMatch(
+			/AOT_STAT\(str_call, 1\);\n(\t[^\n]*\n)*?\tkb_aot_string\(cpu, 0, 1, 0\);/
+		);
+		const strcall = liftDump(text, ['--temps', '--windows', '--regs', '--epochs'], {
+			LIFT_MUTATE: 'strcall'
+		}).c;
+		expect(strcall).not.toContain('aot_str1');
+		expect(strcall.split('kb_aot_string(cpu, 1, 8, 1);')).toHaveLength(3);
+		compiles(c);
+	});
+
+	it('reads a register the region holds only for string where string reads it', () => {
+		const { c } = liftDump(alone, ['--temps', '--windows', '--regs', '--epochs']);
+		expect(c).toContain(
+			'\tif (aot_str1(cpu, 0, 1, cpu->r[6], cpu->r[7], 0)) { cpu->r[7] += df ? (uint64_t) -1 : 1u;'
+		);
+		expect(c).toContain(
+			'\tif (!cpu->r[1]) AOT_STAT(str_in, 1); else if (cpu->r[1] == 1 && aot_str1(cpu, 1, 8, cpu->r[6], cpu->r[7], '
+		);
+		compiles(c);
+	});
+});
+
 describe('lift --lines', () => {
 	it('adds only #line lines, and writes the category as the file and the guest pc as the line', () => {
 		const plain = lift([]).c;
@@ -1142,6 +1636,131 @@ describe('lift --lines', () => {
 	it('puts a branch under dispatch and a flag write under flags', () => {
 		const lines = lift(['--lines'], {}, 'BRZ').c;
 		expect(lines).toMatch(/#line \d+ "dispatch"\n[^\n]*goto/);
+	});
+});
+
+describe('lift flags and dispatch', () => {
+	it('keeps z, n and p as values that read back what aot_flags and aot_cond give', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'lift-'));
+		const src = join(dir, 'lf.c');
+		writeFileSync(
+			src,
+			`#include "aot.h"
+static uint64_t s = 88172645463325252ull;
+static uint64_t rnd(void) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
+static const uint64_t edge[] = {0, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000ull, 0xffffffffull,
+	0x7fffffffffffffffull, 0x8000000000000000ull, ~0ull};
+int main(void) {
+	long n = 0, bad = 0;
+	for (int kind = KB_F_ADD; kind <= KB_F_ROR; kind++)
+		for (int w = 1; w <= 8; w *= 2)
+			for (int i = 0; i < 4000; i++) {
+				uint64_t a = i < 196 ? edge[i % 14] : rnd(), b = i < 196 ? edge[i / 14] : rnd() >> (rnd() & 63), r = i < 196 ? a - b : rnd();
+				int in = (int) rnd();
+				struct aot_fl f = {in & 1, (in >> 1) & 1, (in >> 2) & 1, (in >> 3) & 1, (in >> 4) & 1};
+				struct aot_lf g = AOT_LF(f.n, f.z, f.c, f.v, f.p);
+				aot_flags(&f, kind, a, b, r, w);
+				aot_lflags(&g, kind, a, b, r, w);
+				n++;
+				bad += f.n != AOT_LN(g) || f.z != AOT_LZ(g) || f.c != g.c || f.v != g.v || f.p != AOT_LP(g);
+				for (int c = 0; c < 32; c++) bad += aot_cond(&f, c) != aot_lcond(&g, c);
+				uint64_t x0 = a, d0 = b, x1 = a, d1 = b;
+				int e0 = aot_muldiv(&x0, &d0, &f, 4 + (i & 3), w, r | 1), e1 = aot_lmuldiv(&x1, &d1, &g, 4 + (i & 3), w, r | 1);
+				bad += e0 != e1 || x0 != x1 || d0 != d1 || f.c != g.c || f.v != g.v;
+			}
+	printf("%ld %ld\\n", n, bad);
+	return bad != 0;
+}
+`
+		);
+		const bin = join(dir, 'lf');
+		const cc = spawnSync('clang', [
+			'-std=c11',
+			'-D_DEFAULT_SOURCE',
+			'-DKB_AOT',
+			'-O1',
+			'-Isrc/gmux/katybug',
+			'-o',
+			bin,
+			src
+		]);
+		expect(cc.stderr.toString()).toBe('');
+		const run = spawnSync(bin, { encoding: 'utf8' });
+		expect(run.stdout.trim()).toBe(`${21 * 4 * 4000} 0`);
+		expect(run.status).toBe(0);
+	});
+
+	// one region of 24 blocks, each adding and going on to the next, the last jumping through a register
+	const many = () => {
+		const text = ['arch 0'];
+		for (let k = 0; k < 24; k++) {
+			const pc = 0x1000 + 0x40 * k;
+			text.push(
+				`block ${pc.toString(16)} ${(pc + 0x40).toString(16)} 0 ${k === 23 ? 2 : 1} 5`,
+				`${op.ADD} 8 1 1 2 0`
+			);
+			if (k === 23) text.push(`${op.JMP} 8 0 ${T5} 0 0`);
+		}
+		return `${text.join('\n')}\n`;
+	};
+
+	it('switches a region of more than 16 blocks on a table of block numbers, one slot per pc', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'lift-'));
+		const hot = join(dir, 'd.hot');
+		writeFileSync(hot, many());
+		const out = join(dir, 'out.c');
+		const args = [
+			'--no-warnings',
+			'--experimental-strip-types',
+			'experiments/aot-oracle/scripts/lift.ts',
+			'--temps',
+			'--windows',
+			'--regs'
+		];
+		const run = spawnSync(process.execPath, [...args, out, '1', `${hot}@0x1000-0x1600`], {
+			encoding: 'utf8'
+		});
+		expect(run.status).toBe(0);
+		const c = readFileSync(out, 'utf8');
+		const tab = /static const uint16_t r0_hs\[(\d+)\] = \{([\d,]+)\};/.exec(c);
+		const sw = /switch \(r0_hs\[\(\(uint32_t\) pc \* (\d+)u\) >> (\d+)\]\) \{/.exec(c);
+		expect(tab).not.toBeNull();
+		expect(sw).not.toBeNull();
+		const slots = tab![2]!.split(',').map(Number);
+		expect(slots).toHaveLength(Number(tab![1]));
+		const k = Number(sw![1]);
+		const shift = Number(sw![2]);
+		expect(1 << (32 - shift)).toBe(slots.length);
+		// every block's pc lands on its own number, and each case checks the pc
+		const cases = [
+			...c.matchAll(
+				/case (\d+): if \(pc == 0x([0-9a-f]+)ull && r0_ok\[(\d+)\]\) goto B(\d+); goto out;/g
+			)
+		];
+		expect(new Set(cases.map((m) => Number.parseInt(m[2]!, 16)))).toEqual(
+			new Set(Array.from({ length: 24 }, (_, j) => 0x1000 + 0x40 * j))
+		);
+		for (const [, n, pc, ok, to] of cases) {
+			expect(slots[(Math.imul(Number.parseInt(pc!, 16), k) >>> 0) >>> shift]).toBe(Number(n));
+			expect([Number(ok), Number(to)]).toEqual([Number(n) - 1, Number(n) - 1]);
+		}
+		expect(slots.filter((s) => s > 0)).toHaveLength(24);
+		const cc = spawnSync('clang', [
+			'-fsyntax-only',
+			'-std=c11',
+			'-D_DEFAULT_SOURCE',
+			'-D_DARWIN_C_SOURCE',
+			'-DKB_AOT',
+			'-Isrc/gmux/katybug',
+			out
+		]);
+		expect(cc.stderr.toString()).toBe('');
+		// 16 blocks or fewer keep the switch on the pc
+		const small = spawnSync(process.execPath, [...args, out, '1', `${hot}@0x1000-0x1400`], {
+			encoding: 'utf8'
+		});
+		expect(small.status).toBe(0);
+		expect(readFileSync(out, 'utf8')).toContain('\tswitch (pc) {');
 	});
 });
 
@@ -1190,5 +1809,124 @@ describe('lift --windows over several regions', () => {
 		expect(c).toContain('static struct kb_ic r1_win[2];');
 		expect(c).toContain('static struct kb_ic r2_win[2];');
 		expect(run.stderr).toContain('6 windows');
+	});
+});
+
+describe('lift windows across edges, constant jumps and exits', () => {
+	// A (0x1000) loads 8 bytes at r5 + 8 and r5 + 16 and falls into B (0x1010), which loads r5 + 16 and branches back
+	// to A or falls into C (0x1020); `write` makes A write r5 after its loads, so B's window is no longer A's
+	const text = (write = false) =>
+		[
+			'arch 0',
+			`block 1000 1010 0 ${write ? 4 : 3} 9`,
+			`${op.LD} 8 1 5 0 8`,
+			`${op.LD} 8 6 5 0 16`,
+			`${op.ADD} 8 3 3 4 0`,
+			...(write ? [`${op.ADD} 8 5 5 4 0`] : []),
+			'block 1010 1020 1000 3 9',
+			`${op.LD} 8 2 5 0 16`,
+			`${op.ADD} 8 3 3 4 0`,
+			`${op.BR} 8 0 0 0 0`,
+			'block 1020 1021 0 2 5',
+			`${op.ADD} 8 3 3 4 0`,
+			`${op.JMP} 8 0 ${T5} 0 0`,
+			''
+		].join('\n');
+	const run = (dump: string, env: Record<string, string> = {}, extra: string[] = []) => {
+		const dir = mkdtempSync(join(tmpdir(), 'lift-'));
+		const hot = join(dir, 'd.hot');
+		writeFileSync(hot, dump);
+		const out = join(dir, 'out.c');
+		const r = spawnSync(
+			process.execPath,
+			[
+				'--no-warnings',
+				'--experimental-strip-types',
+				'experiments/aot-oracle/scripts/lift.ts',
+				'--temps',
+				'--windows',
+				'--regs',
+				'--epochs',
+				...extra,
+				out,
+				'1',
+				`${hot}@0x1000-0x1fff`
+			],
+			{ env: { ...process.env, ...env }, encoding: 'utf8' }
+		);
+		expect(r.status).toBe(0);
+		return { c: readFileSync(out, 'utf8'), out };
+	};
+	const syntax = (out: string) =>
+		spawnSync('clang', [
+			'-fsyntax-only',
+			'-std=c11',
+			'-D_DEFAULT_SOURCE',
+			'-D_DARWIN_C_SOURCE',
+			'-DKB_AOT',
+			'-DKB_COUNT',
+			'-DKB_EPOCH=1',
+			'-Isrc/gmux/katybug',
+			out
+		]).stderr.toString();
+
+	it('hands a block the window of the block before it when the root register is unchanged', () => {
+		const { c, out } = run(text());
+		// A's window starts 8 bytes before B's, so B takes A's pointer plus 8 and enters past its resolve
+		expect(c).toContain(
+			'{ if (AOT_CONTINUE(r0_ok[1], 0)) { hc1_0 = w0 + 8; goto H1; } pc = 0x1010ull; goto out; }'
+		);
+		expect(c).toMatch(
+			/H1:\n\tic = r0_blk\[1\]->ic;\n\tAOT_COUNT_BLOCK\(r0_blk\[1\]\);\n\tw0 = hc1_0;\n\tAOT_STAT\(win_enter, 0\);\nT1: ;/
+		);
+		// B's window does not cover A's, so the branch back resolves A's again
+		expect(c).toContain('if (AOT_CONTINUE(r0_ok[0], 1)) goto B0;');
+		expect(syntax(out)).toBe('');
+	});
+
+	it('resolves the window again when the block before writes its root, or under noinherit', () => {
+		for (const c of [run(text(true)).c, run(text(), { LIFT_MUTATE: 'noinherit' }).c]) {
+			expect(c).not.toContain('goto H1');
+			expect(c).not.toContain('hc1_0');
+			expect(c).toContain(
+				'{ if (AOT_CONTINUE(r0_ok[1], 0)) goto B1; pc = 0x1010ull; goto out; }'
+			);
+		}
+	});
+
+	it('hits a one-piece window with one compare against the offsets kept beside its cache', () => {
+		const { c } = run(text());
+		expect(c).toContain('static uint64_t r0_wl[2];');
+		expect(c).toContain('\tmemset(r0_wl, 0, sizeof r0_wl);');
+		expect(c).toContain(
+			'w0 = va - q->lo < r0_wl[0] ? q->host + (va - q->lo) : aot_win_at(cpu, q, &r0_wl[0], va, 16u, KB_R); }'
+		);
+		const old = run(text(), { LIFT_MUTATE: 'nolim' }).c;
+		expect(old).toContain(
+			'w0 = 16u <= q->span && va - q->lo <= q->span - 16u ? q->host + (va - q->lo) : kb_host_ic_at(cpu, q, va, 16u, KB_R); }'
+		);
+	});
+
+	it('goes to a block of its own region through a constant jump without the switch', () => {
+		const dump = text()
+			.replace(
+				`${op.JMP} 8 0 ${T5} 0 0`,
+				`${op.MOVI} 8 ${T5} 0 0 4096\n${op.JMP} 8 0 ${T5} 0 0`
+			)
+			.replace('block 1020 1021 0 2 5', 'block 1020 1021 0 3 5');
+		const { c, out } = run(dump);
+		expect(c).toContain(
+			'\t{ if (AOT_CONTINUE(r0_ok[0], 1)) goto B0; pc = 0x1000ull; goto out; }'
+		);
+		expect(c).not.toContain(`pc = g${T5};`);
+		expect(run(text()).c).toContain(
+			`pc = g${T5}; if (AOT_CONTINUE(1, pc <= 0x1020ull)) goto dispatch; goto out;`
+		);
+		expect(syntax(out)).toBe('');
+	});
+
+	it('counts each exit with the region that left', () => {
+		const { c } = run(text());
+		expect(c).toContain('AOT_COUNT_EXIT(pc, 0);');
 	});
 });

@@ -61,12 +61,12 @@ export const L = {
 	cpuV: 548,
 	cpuP: 552,
 	cpuDf: 592,
-	cpuExited: 600,
-	cpuMapgen: 35928,
-	cpuFault: 52408,
-	cpuIpc: 52568,
-	cpuFaultSig: 55356,
-	cpuSigreturned: 55364,
+	cpuExited: 988,
+	cpuMapgen: 36320,
+	cpuFault: 52800,
+	cpuIpc: 52960,
+	cpuFaultSig: 55748,
+	cpuSigreturned: 55756,
 	blkIns: 28,
 	blkIc: 32
 };

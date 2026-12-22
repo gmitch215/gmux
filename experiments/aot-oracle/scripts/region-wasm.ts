@@ -31,6 +31,7 @@ const workloads: Record<string, string> = {
 	gzip: '$B/busybox-amd64 gzip -9 -c /tmp/in',
 	bzip2: '$B/busybox-amd64 bzip2 -9 -c /tmp/in',
 	sqlite: `$B/sqlite3 :memory: 'with recursive c(x) as (select 1 union all select x+1 from c where x<${100000 * scale}) select count(*), sum(x*x) % 1000003 from c;'`,
+	sqlfile: `$B/sqlite3 /tmp/sf-$($B/busybox cat /proc/sys/kernel/random/uuid).db 'pragma synchronous=off; pragma journal_mode=off; create table t(a integer primary key, b text, c integer); begin; with recursive s(x) as (select 1 union all select x+1 from s where x<${30000 * scale}) insert into t select x, hex(x*77), (x*7919)%100003 from s; commit; create index tc on t(c); select count(*), sum(c) from t where c between 1000 and 60000; select group_concat(a) from (select a from t where c=4242 order by a limit 5); select c, count(*) from t group by c order by 2 desc, 1 limit 3;'`,
 	bash: `$B/bash -c 'i=0; s=0; while [ $i -lt ${20000 * scale} ]; do s=$((s+i*i%7)); i=$((i+1)); done; echo $s'`,
 	entry: '$B/entry-guest'
 };
@@ -190,6 +191,7 @@ const rssFirst = new Map<string, number>();
 const dropped = new Set<string>();
 for (const a of arms) {
 	const t = await measure(a, 'first', `{ ${a.env}${workloads[workload]!}; } | $B/busybox md5sum`);
+	if (workload === 'sqlfile') await a.vm?.run('$B/busybox rm -f /tmp/sf-*.db');
 	if (!t) {
 		dropped.add(a.label);
 		continue;
@@ -208,6 +210,7 @@ for (let r = 0; r < rounds; r++) {
 	for (const a of r % 2 ? [...arms].reverse() : arms) {
 		if (dropped.has(a.label)) continue;
 		const t = await measure(a, String(r + 1), `${a.env}${workloads[workload]!} > /dev/null`);
+		if (workload === 'sqlfile') await a.vm?.run('$B/busybox rm -f /tmp/sf-*.db');
 		if (!t) dropped.add(a.label);
 		else if (t.noisy) noisy++;
 		else {

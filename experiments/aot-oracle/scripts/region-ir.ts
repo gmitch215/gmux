@@ -17,6 +17,18 @@ export const OPS = opBody
 	.filter(Boolean);
 export const op = Object.fromEntries(OPS.map((name, i) => [name.replace(/^KB_/, ''), i])) as Record<string, number>;
 export const opName = (o: number) => OPS[o]!.replace(/^KB_/, '');
+// KB_SUPER's fused pairs (codes after KB_PRIM) by their first op; the second op keeps its own line in a dump
+const fusedFirst = (/enum kb_super\s*\{([\s\S]*?)\}/.exec(header)?.[1] ?? '')
+	.split(',')
+	.map((s) => /KB_SUP_([A-Z0-9]+?)_/.exec(s)?.[1])
+	.filter((s): s is string => !!s)
+	.map((name) => op[name]!);
+const plainOp = (o: number) => {
+	if (o <= op.PRIM!) return o;
+	const first = fusedFirst[o - op.PRIM! - 1];
+	if (first === undefined) throw new Error(`op ${o} is past KB_PRIM and not a pair in kb.h's enum kb_super`);
+	return first;
+};
 export const KB_ZERO = 63;
 export const KB_T0 = 32;
 export const SP = 4; // rsp
@@ -58,7 +70,7 @@ export function parseText(text: string): Block[] {
 		const ins: Ins[] = [];
 		for (let k = 1; k <= n; k++) {
 			const f = lines[i + k]!.split(' ');
-			ins.push({ op: +f[0]!, w: +f[1]!, a: +f[2]!, b: +f[3]!, c: +f[4]!, imm: BigInt(f[5]!) });
+			ins.push({ op: plainOp(+f[0]!), w: +f[1]!, a: +f[2]!, b: +f[3]!, c: +f[4]!, imm: BigInt(f[5]!) });
 		}
 		i += n;
 		// runs that left at each interior exit, by op index
