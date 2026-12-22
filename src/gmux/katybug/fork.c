@@ -6,6 +6,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+    #include <sys/sysinfo.h>
+#endif
 
 #include "kb.h"
 
@@ -24,6 +27,8 @@ extern char** environ;
 
 #define BLOCKS_MAX (256ull << 20)
 #define HINTS_MAX (1u << 20)
+/* what a chunk of persist.c's pack comes to: 63 pages */
+#define PACK_CHUNK_MAX (63u << 12)
 
 /* the pcs a child's cache held when it exited, sent to the parent down a
    pipe that stays open in every child (nonblocking, in writes that are whole
@@ -34,8 +39,11 @@ static uint64_t* hints;
 static size_t hint_cap, hint_n;
 static int hint_full;
 static const struct kb_cpu* reporter;
-static uint8_t* packed;
-static size_t packed_len;
+static struct chunk {
+    uint8_t* p;
+    size_t n;
+}* packed;
+static size_t packed_n, packed_cap;
 static uint64_t packed_key[4];
 
 static size_t hint_slot(uint64_t pc) {
@@ -155,6 +163,64 @@ int kb_fork_by_exec(void) {
 #endif
 }
 
+/* the parent and every child it forks hold a copy of the packed table, so it
+   stays under a sixty-fourth of the machine's memory, and no chunk is taken
+   that leaves less than an eighth of it free (at most 8 MiB, so a host with
+   gigabytes is never refused): a small machine runs its forks with few of the
+   blocks or none, and a large one keeps them all */
+static uint64_t pack_cap(void) {
+#if defined(__linux__)
+    struct sysinfo si;
+    if (!sysinfo(&si))
+        return (uint64_t) si.totalram * (si.mem_unit ? si.mem_unit : 1) / 64;
+#endif
+    return UINT64_MAX;
+}
+
+static int pack_room(uint64_t n) {
+#if defined(__linux__)
+    struct sysinfo si;
+    if (!sysinfo(&si)) {
+        uint64_t unit = si.mem_unit ? si.mem_unit : 1;
+        uint64_t keep = (uint64_t) si.totalram * unit / 8;
+        if (keep > 8ull << 20) keep = 8ull << 20;
+        return (uint64_t) si.freeram * unit >= n + keep;
+    }
+#else
+    (void) n;
+#endif
+    return 1;
+}
+
+/* the packed table is kept while nothing it holds can have changed; the child
+   checks each block's bytes again whatever the table says. It is a list of
+   chunks, none larger than the no-MMU kernel can reliably find memory for. A
+   refused or empty pack keeps its key too, or every fork asks for the same
+   memory again; chunks made before a refusal are kept */
+static void pack_for(struct kb_cpu* cpu, const uint64_t key[4]) {
+    if (!memcmp(key, packed_key, sizeof packed_key)) return;
+    for (size_t i = 0; i < packed_n; i++) free(packed[i].p);
+    packed_n = 0;
+    memcpy(packed_key, key, sizeof packed_key);
+    uint64_t at = 0, held = 0, limit = pack_cap();
+    uint8_t* p;
+    size_t n;
+    while (hint_n && held < limit && pack_room(PACK_CHUNK_MAX) &&
+           kb_persist_pack(cpu, hint_has, &at, &p, &n) > 0) {
+        held += n;
+        if (packed_n == packed_cap) {
+            size_t cap = packed_cap ? 2 * packed_cap : 16;
+            struct chunk* q = realloc(packed, cap * sizeof *packed);
+            if (!q) {
+                free(p);
+                return;
+            }
+            packed = q, packed_cap = cap;
+        }
+        packed[packed_n++] = (struct chunk){p, n};
+    }
+}
+
 /** the parent's half: the child's pid, or a negative Linux errno */
 int64_t kb_fork(struct kb_cpu* cpu) {
     hint_open();
@@ -214,19 +280,15 @@ int64_t kb_fork(struct kb_cpu* cpu) {
     if (!bad) {
         int32_t out = hint_w;
         hint_drain();
-        /* the packed table is kept while nothing it holds can have changed;
-           the child checks each block's bytes again whatever the table says */
         uint64_t key[4] = {cpu->decoded, cpu->traces, cpu->codegen, hint_n};
-        if (!packed_len || memcmp(key, packed_key, sizeof key)) {
-            free(packed);
-            packed =
-                hint_n ? kb_persist_pack(cpu, &packed_len, hint_has) : NULL;
-            if (!packed) packed_len = 0;
-            memcpy(packed_key, key, sizeof key);
+        pack_for(cpu, key);
+        bad = put(p[1], &out, sizeof out);
+        for (size_t i = 0; !bad && i < packed_n; i++) {
+            uint64_t len = packed[i].n;
+            bad = put(p[1], &len, sizeof len) || put(p[1], packed[i].p, len);
         }
-        uint64_t sent = packed_len;
-        bad = put(p[1], &out, sizeof out) || put(p[1], &sent, sizeof sent) ||
-              (sent && put(p[1], packed, packed_len));
+        uint64_t end = 0;
+        bad = bad || put(p[1], &end, sizeof end);
     }
     close(p[1]);
     /* a child that got no state exits 127 on its own; the parent still sees a
@@ -260,6 +322,9 @@ int kb_resume(struct kb_cpu* cpu, int fd) {
     }
     kb_nofile_set(nofile);
     memset(cpu->cache, 0, sizeof cpu->cache);
+    /* the parent's host pointers, valid for a mapgen this process shares */
+    memset(cpu->ldc, 0, sizeof cpu->ldc);
+    memset(cpu->stc, 0, sizeof cpu->stc);
     cpu->marks = NULL;
     cpu->nmarks = cpu->capmarks = 0;
     cpu->trace = NULL;
@@ -295,21 +360,25 @@ int kb_resume(struct kb_cpu* cpu, int fd) {
      */
     int32_t out = -1;
     uint64_t sent;
-    uint8_t* blocks = NULL;
-    if (!get(fd, &out, sizeof out) && !get(fd, &sent, sizeof sent) && sent) {
-        blocks = sent <= BLOCKS_MAX ? malloc(sent) : NULL;
+    int more = !get(fd, &out, sizeof out);
+    while (more && !get(fd, &sent, sizeof sent) && sent) {
+        uint8_t* blocks =
+            sent <= BLOCKS_MAX && pack_room(sent) ? malloc(sent) : NULL;
         if (blocks && get(fd, blocks, sent)) {
             free(blocks);
-            blocks = NULL;
+            break;
+        }
+        if (blocks) {
+            kb_persist_adopt(cpu, blocks, (size_t) sent);
+            continue;
         }
         uint8_t skip[4096];
-        for (uint64_t left = blocks ? 0 : sent; left;) {
+        for (uint64_t left = sent; left;) {
             size_t k = left < sizeof skip ? (size_t) left : sizeof skip;
             if (get(fd, skip, k)) break;
             left -= k;
         }
     }
-    if (blocks) kb_persist_adopt(cpu, blocks, (size_t) sent);
     if (out >= 0 && fcntl(out, F_GETFD) >= 0) {
         hint_out = out;
         reporter = cpu;

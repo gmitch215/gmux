@@ -56,6 +56,62 @@ static void say(char who, int v) {
     sys6(NR_WRITE, 1, (long) out, 6, 0, 0, 0);
 }
 
+static char src[256], dst[256];
+
+/* one-element string moves, which reach memory through the helper caches */
+static int copy(char base) {
+    for (int i = 0; i < 256; i++) src[i] = (char) (base + i);
+    char* s = src;
+    char* d = dst;
+    for (int i = 0; i < 256; i++)
+        __asm__ volatile("movsb" : "+S"(s), "+D"(d) : : "memory");
+    for (int i = 0; i < 256; i++)
+        if (dst[i] != (char) (base + i)) return 0;
+    return 1;
+}
+
+/* mode m: the parent warms the caches with a copy, the child copies other bytes
+ * and must see its own memory, and the parent still holds its own */
+static void mem_mode(void) {
+    int ok = copy(1), status = 0;
+    long pid = sys6(NR_FORK, 0, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        say('c', copy(2));
+        sys6(NR_EXIT, 0, 0, 0, 0, 0, 0);
+    }
+    sys6(NR_WAIT4, pid, (long) &status, 0, 0, 0, 0);
+    say('p', ok && status == 0);
+    sys6(NR_EXIT, status != 0, 0, 0, 0, 0, 0);
+}
+
+/* eight runs of 5000 blocks, a test and a branch each */
+__asm__(".irp i,0,1,2,3,4,5,6,7\n.globl part\\i\npart\\i:\n.rept 5000\n"
+        " test %eax, %eax\n jz 1f\n1: inc %ecx\n.endr\n ret\n.endr\n");
+extern void part0(void), part1(void), part2(void), part3(void), part4(void),
+    part5(void), part6(void), part7(void);
+static void (*const parts[8])(void) = {part0, part1, part2, part3,
+                                       part4, part5, part6, part7};
+
+/* mode b: the parent decodes the 40000 blocks, each of eight children runs one
+ * run and reports it, and the ninth runs all of them from the parent's table,
+ * which is larger than 4 MiB by then */
+static void big_mode(void) {
+    int status = 0;
+    for (int i = 0; i < 8; i++) parts[i]();
+    for (int i = 0; i < 9; i++) {
+        long pid = sys6(NR_FORK, 0, 0, 0, 0, 0, 0);
+        if (pid == 0) {
+            for (int j = 0; j < 8; j++)
+                if (i == 8 || i == j) parts[j]();
+            say('c', i);
+            sys6(NR_EXIT, 0, 0, 0, 0, 0, 0);
+        }
+        sys6(NR_WAIT4, pid, (long) &status, 0, 0, 0, 0);
+    }
+    say('p', status == 0);
+    sys6(NR_EXIT, status != 0, 0, 0, 0, 0, 0);
+}
+
 /* the parent runs the code at CODE, forks twice (the second child starts with
  * the blocks the first one ran), and each child and the parent run it again;
  * every line is the value the process itself must see. Mode s rewrites the
@@ -68,6 +124,8 @@ static void say(char who, int v) {
 void main_(long* sp) {
     char* mode = ((char**) (sp + 1))[1];
     if (!mode) mode = "c";
+    if (mode[0] == 'm') mem_mode();
+    if (mode[0] == 'b') big_mode();
     sys6(NR_MMAP, (long) CODE, 4096, 7, MAP_FIXED_ANON, -1, 0);
     int (*volatile call)(void) = (int (*)(void)) CODE;
     int pv = 0, status = 0;

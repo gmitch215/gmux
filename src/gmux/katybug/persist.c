@@ -42,8 +42,9 @@ struct table {
     uint64_t** seg;
     int *head, *next; /* records by pc: a bucket's first, the one after */
     uint32_t mask;
-    uint8_t* blob; /* a fork's table: ins, pcs and seg point into it, and a
-                      block takes copies */
+    uint8_t* blob;      /* a fork's table: ins, pcs and seg point into it, and a
+                           block takes copies */
+    struct table* more; /* a fork's table comes in chunks: the one before */
     char path[4096];
 };
 
@@ -220,11 +221,8 @@ void kb_persist_load(struct kb_cpu* cpu, const char* elf) {
     if (t->count) index_records(t);
 }
 
-/** b, holding only its pc, filled from a record whose code still matches; 0
- * when there is none, and b stays as it was */
-int kb_persist_take(struct kb_cpu* cpu, struct kb_block* b) {
-    struct table* t = cpu->persist;
-    if (!t || !t->head) return 0;
+static int take_from(struct kb_cpu* cpu, struct table* t, struct kb_block* b) {
+    if (!t->head) return 0;
     for (int i = t->head[bucket(t, b->pc)]; i >= 0; i = t->next[i]) {
         struct record* r = &t->rec[i];
         if (r->pc != b->pc || !t->ins[i]) continue;
@@ -274,6 +272,14 @@ int kb_persist_take(struct kb_cpu* cpu, struct kb_block* b) {
     return 0;
 }
 
+/** b, holding only its pc, filled from a record whose code still matches; 0
+ * when there is none, and b stays as it was */
+int kb_persist_take(struct kb_cpu* cpu, struct kb_block* b) {
+    for (struct table* t = cpu->persist; t; t = t->more)
+        if (take_from(cpu, t, b)) return 1;
+    return 0;
+}
+
 /** every current block, with its profile, into the cache file (a new file
  * renamed over the old, so a reader never sees half of one) */
 void kb_persist_save(struct kb_cpu* cpu) {
@@ -306,10 +312,12 @@ void kb_persist_save(struct kb_cpu* cpu) {
 
 #define PACK_MAGIC 0x4b464b42u /* "BKFK" */
 #define PACK_HEAD 16
+/* 63 pages and the allocator's header make one 64-page block */
+#define PACK_CHUNK (63u << 12)
 
 static int pack_room(uint8_t** p, size_t* cap, size_t used, size_t more) {
     if (used + more <= *cap) return 1;
-    size_t want = *cap ? *cap : 1u << 16;
+    size_t want = *cap;
     while (used + more > want) want *= 2;
     uint8_t* q = realloc(*p, want);
     if (!q) return 0;
@@ -317,22 +325,29 @@ static int pack_room(uint8_t** p, size_t* cap, size_t used, size_t more) {
     return 1;
 }
 
-/** the blocks a fork's child may start with: every block that is current and
- * that want names (any, when it is NULL), with the hash of its guest bytes, in
- * one malloc'd buffer of *n bytes for kb_persist_adopt (NULL when there are
- * none). A block current under cpu->codegen holds the bytes it was decoded
+/** the next chunk of the blocks a fork's child may start with, up to
+ * PACK_CHUNK bytes (a block larger than that makes a chunk alone): every
+ * block that is current and that want names (any, when it is NULL), with the
+ * hash of its guest bytes, in one malloc'd buffer of *n bytes for
+ * kb_persist_adopt. *at is where the walk stands, 0 for the first chunk.
+ * Returns 1 with the chunk in *out, 0 when no block is left, -1 when memory
+ * ran out. A block current under cpu->codegen holds the bytes it was decoded
  * from, so hashing them now gives the hash they had then */
-uint8_t* kb_persist_pack(
-    struct kb_cpu* cpu, size_t* n, int (*want)(uint64_t pc)
+int kb_persist_pack(
+    struct kb_cpu* cpu, int (*want)(uint64_t pc), uint64_t* at, uint8_t** out,
+    size_t* n
 ) {
-    *n = 0;
-    if (cpu->arch == KB_WASM || cpu->trace) return NULL;
-    uint8_t* p = NULL;
-    size_t cap = 0, used = PACK_HEAD;
+    *out = NULL, *n = 0;
+    if (cpu->arch == KB_WASM || cpu->trace) return 0;
+    size_t cap = PACK_CHUNK, used = PACK_HEAD;
+    uint8_t* p = malloc(cap);
+    if (!p) return -1;
     uint32_t count = 0;
-    if (!pack_room(&p, &cap, 0, PACK_HEAD)) return NULL;
-    for (int k = 0; k < 4096; k++)
-        for (struct kb_block* b = cpu->cache[k]; b; b = b->chain) {
+    uint64_t k = *at >> 32, skip = *at & 0xffffffffu;
+    for (; k < 4096; k++, skip = 0) {
+        uint64_t idx = 0;
+        for (struct kb_block* b = cpu->cache[k]; b; b = b->chain, idx++) {
+            if (idx < skip) continue;
             if (b->codegen != cpu->codegen || !b->n || !b->ins) continue;
             if (want && !want(b->pc)) continue;
             if (!b->hashed) b->code = kb_code_hash(cpu, b, &b->hashed);
@@ -342,11 +357,14 @@ uint8_t* kb_persist_pack(
             size_t pcsb =
                 b->pcs ? (sizeof(uint32_t) * (size_t) b->n + 7) & ~(size_t) 7
                        : 0;
-            if (!pack_room(
-                    &p, &cap, used, sizeof(struct record) + segb + insb + pcsb
-                )) {
+            size_t need = sizeof(struct record) + segb + insb + pcsb;
+            if (count && used + need > PACK_CHUNK) {
+                *at = k << 32 | idx;
+                goto full;
+            }
+            if (!pack_room(&p, &cap, used, need)) {
                 free(p);
-                return NULL;
+                return -1;
             }
             struct record r;
             memset(&r, 0, sizeof r);
@@ -364,22 +382,25 @@ uint8_t* kb_persist_pack(
             }
             count++;
         }
+    }
+    *at = 4096ull << 32;
+full:
     if (!count) {
         free(p);
-        return NULL;
+        return 0;
     }
     uint32_t magic = PACK_MAGIC;
     memset(p, 0, PACK_HEAD);
     memcpy(p, &magic, 4);
     memcpy(p + 4, &count, 4);
-    *n = used;
-    return p;
+    *out = p, *n = used;
+    return 1;
 }
 
-/** the child's table over the buffer kb_persist_pack made, which the table
- * keeps; blocks come out of it through kb_persist_take */
+/** a child's table over a chunk kb_persist_pack made, which the table keeps;
+ * blocks come out of it through kb_persist_take. Each chunk adds a table to
+ * the ones before it */
 void kb_persist_adopt(struct kb_cpu* cpu, uint8_t* blob, size_t n) {
-    cpu->persist = NULL;
     uint32_t magic, count;
     struct table* t = n >= PACK_HEAD ? calloc(1, sizeof *t) : NULL;
     if (!t) {
@@ -423,5 +444,6 @@ void kb_persist_adopt(struct kb_cpu* cpu, uint8_t* blob, size_t n) {
         free(blob);
         return;
     }
+    t->more = cpu->persist;
     cpu->persist = t;
 }
