@@ -85,7 +85,8 @@ static uint8_t* block_resize(uint8_t* p, uint64_t n, uint64_t n2) {
     return q;
 }
 
-static int last = -1;
+/* a mapping index per 4 KiB page, used only while that mapping holds the va */
+static uint16_t hint[256];
 
 /* the last piece an image's file could not fill (it ends before a page the
  * piece holds): an access in it is a SIGBUS, as a file mapping's is */
@@ -93,19 +94,18 @@ static uint64_t bus_lo, bus_hi;
 
 /* the mapping holding va; mappings never overlap */
 static struct kb_mapping* find(struct kb_cpu* cpu, uint64_t va) {
-    if (last >= 0 && last < cpu->nmaps && va >= cpu->maps[last].start &&
-        va < cpu->maps[last].end)
-        return &cpu->maps[last];
+    uint16_t* h = &hint[(va >> 12) & 255];
+    if (*h < cpu->nmaps && va >= cpu->maps[*h].start && va < cpu->maps[*h].end)
+        return &cpu->maps[*h];
     for (int i = 0; i < cpu->nmaps; i++)
         if (va >= cpu->maps[i].start && va < cpu->maps[i].end) {
-            last = i;
+            *h = (uint16_t) i;
             return &cpu->maps[i];
         }
     return NULL;
 }
 
 static void changed(struct kb_cpu* cpu) {
-    last = -1;
     bus_lo = bus_hi = 0;
     cpu->mapgen++;
     KB_BUMP_AS(map);
@@ -460,38 +460,51 @@ static int source(
  * when m has one: NULL when the file cannot give it). w: the caller may write
  * it, so a shared piece is copied; otherwise a read-only piece of a file is
  * the file's own pages */
-static uint8_t* piece(
-    struct kb_cpu* cpu, struct kb_mapping* m, uint64_t va, uint64_t* lo,
-    uint64_t* hi, int w
+__attribute__((noinline)) static uint8_t* piece_slow(
+    struct kb_cpu* cpu, struct kb_mapping* m, uint64_t va, int w
 ) {
-    uint64_t i = (va >> m->bits) - (m->start >> m->bits);
-    bounds(m, i, lo, hi);
+    uint64_t i = (va >> m->bits) - (m->start >> m->bits), lo, hi;
+    bounds(m, i, &lo, &hi);
     uint8_t* p = m->pieces[i];
-    if (p) {
-        if (!kb_shared(p)) return p;
-        return w ? unshare(cpu, m, i) : plain(p);
-    }
+    if (p) return w ? unshare(cpu, m, i) : plain(p);
     int fd = -1, n = 0;
     const struct kb_seg* seg = NULL;
     int from = source(cpu, m, &fd, &seg, &n);
     if (KB_SHARE && !w && from) {
-        p = share_new(fd, seg, n, *lo, *hi);
+        p = share_new(fd, seg, n, lo, hi);
         if (p) {
             m->pieces[i] = (uint8_t*) ((uintptr_t) p | 1);
             cpu->image_filled++, shared_made++;
             return p;
         }
     }
-    p = block_new(*hi - *lo);
+    p = block_new(hi - lo);
     if (p && from) {
-        if (image_read(fd, seg, n, p, *lo, *hi - *lo)) {
-            block_free(p, *hi - *lo);
-            bus_lo = *lo, bus_hi = *hi;
+        if (image_read(fd, seg, n, p, lo, hi - lo)) {
+            block_free(p, hi - lo);
+            bus_lo = lo, bus_hi = hi;
             return NULL;
         }
         cpu->image_filled++;
     }
     return m->pieces[i] = p;
+}
+
+/* a private piece that is there takes no call, so callers need no frame */
+static inline uint8_t* piece_at(
+    struct kb_cpu* cpu, struct kb_mapping* m, uint64_t va, int w
+) {
+    uint8_t* p = m->pieces[(va >> m->bits) - (m->start >> m->bits)];
+    if (p && !kb_shared(p)) return p;
+    return piece_slow(cpu, m, va, w);
+}
+
+static uint8_t* piece(
+    struct kb_cpu* cpu, struct kb_mapping* m, uint64_t va, uint64_t* lo,
+    uint64_t* hi, int w
+) {
+    bounds(m, (va >> m->bits) - (m->start >> m->bits), lo, hi);
+    return piece_at(cpu, m, va, w);
 }
 
 /** the block of the piece of m holding va, for writing: made on first touch
@@ -532,6 +545,9 @@ int kb_file_map(
 ) {
     struct stat st;
     char b;
+#ifdef KB_IDENTITY
+    return 0; /* identity pieces are never filled from the file */
+#endif
     if (cpu->nfiles == KB_FILES || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
         !st.st_size || pread(fd, &b, 1, (off_t) off) < 0)
         return 0;
@@ -629,7 +645,8 @@ static uint8_t* translate(
         return NULL;
     if ((acc & NOWX) && a == KB_W && (m->prot & KB_X)) return NULL;
     uint64_t lo, hi;
-    uint8_t* p = piece(cpu, m, va, &lo, &hi, a == KB_W);
+    bounds(m, (va >> m->bits) - (m->start >> m->bits), &lo, &hi);
+    uint8_t* p = piece_at(cpu, m, va, a == KB_W);
     if (!p) return NULL;
     if (va + len > hi) {
         if (cross) *cross = 1;
@@ -644,6 +661,83 @@ static uint8_t* translate(
     return p + (va - lo);
 }
 
+#ifdef KB_IDENTITY
+    #include <stdio.h>
+
+    #ifndef MAP_FIXED_NOREPLACE
+        #define MAP_FIXED_NOREPLACE 0x100000
+    #endif
+
+    #ifdef KB_WINDOW
+        #ifndef KB_WINDOW_MMAP
+            #define KB_WINDOW_MMAP (8ull << 20)
+        #endif
+        #define IDENT_AT(a) (kb_window + (a))
+uint8_t kb_window[KB_WINDOW]
+    __attribute__((aligned(4096), visibility("hidden")));
+static uint64_t win_peak[3];
+
+/* guest address a is kb_window + a */
+static int ident_map(uint64_t s, uint64_t len) {
+    if (s + len < s || s + len > KB_WINDOW) {
+        fprintf(
+            stderr, "katybug: window: cannot map %llx + %llx\n",
+            (unsigned long long) s, (unsigned long long) len
+        );
+        return -1;
+    }
+    int k = s + len == KB_WINDOW ? 2 : s >= KB_WINDOW_MMAP;
+    if (s + len > win_peak[k]) win_peak[k] = s + len;
+    memset(kb_window + s, 0, len);
+    return 0;
+}
+
+static void ident_unmap(uint64_t s, uint64_t len) {
+    (void) s, (void) len;
+}
+
+__attribute__((destructor)) static void win_report(void) {
+    if (getenv("KATYBUG_WINDOW_REPORT"))
+        fprintf(
+            stderr, "katybug: window peak: brk %llx, mmap %llx, stack %llx\n",
+            (unsigned long long) win_peak[0], (unsigned long long) win_peak[1],
+            (unsigned long long) win_peak[2]
+        );
+}
+    #else
+        #define IDENT_AT(a) ((uint8_t*) (uintptr_t) (a))
+
+static void ident_unmap(uint64_t s, uint64_t len) {
+    munmap((void*) s, len);
+}
+
+/* a mapping lives at its guest address in the host */
+static int ident_map(uint64_t s, uint64_t len) {
+    void* p = mmap(
+        (void*) s, len, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0
+    );
+    if (p != MAP_FAILED && (uint64_t) p == s) return 0;
+    if (p != MAP_FAILED) munmap(p, len);
+    fprintf(
+        stderr, "katybug: identity: cannot map %llx + %llx\n",
+        (unsigned long long) s, (unsigned long long) len
+    );
+    return -1;
+}
+    #endif
+
+/* pieces [i0, i1) of the mapping at s point at their own guest addresses */
+static void ident_fill(
+    uint8_t** pieces, uint64_t s, int bits, uint64_t i0, uint64_t i1
+) {
+    for (uint64_t i = i0; i < i1; i++) {
+        uint64_t g = ((s >> bits) + i) << bits;
+        pieces[i] = IDENT_AT(g > s ? g : s);
+    }
+}
+#endif
+
 /* a mapping across a becomes two at a; the piece across it is copied into two
  */
 static int split(struct kb_cpu* cpu, uint64_t a) {
@@ -657,6 +751,9 @@ static int split(struct kb_cpu* cpu, uint64_t a) {
     if (!up) return -1;
     uint64_t lo, hi;
     bounds(m, i, &lo, &hi);
+#ifdef KB_IDENTITY
+    if (mid) up[0] = m->pieces[i] + (a - lo);
+#else
     if (mid && m->pieces[i]) {
         up[0] = block_new(hi - a);
         if (!up[0]) {
@@ -679,6 +776,7 @@ static int split(struct kb_cpu* cpu, uint64_t a) {
         }
         m->pieces[i] = low;
     }
+#endif
     for (uint64_t k = mid; k < n; k++) up[k] = m->pieces[i + k];
     uint8_t** keep = realloc(
         m->pieces, (size_t) kb_pieces(m->start, a, m->bits) * sizeof *keep
@@ -692,6 +790,11 @@ static int split(struct kb_cpu* cpu, uint64_t a) {
 }
 
 static void release(struct kb_mapping* m) {
+#ifdef KB_IDENTITY
+    ident_unmap(m->start, m->end - m->start);
+    free(m->pieces);
+    return;
+#endif
     uint64_t n = kb_pieces(m->start, m->end, m->bits);
     for (uint64_t i = 0; i < n; i++) {
         uint64_t lo, hi;
@@ -725,7 +828,8 @@ static uint8_t* span(struct kb_cpu* cpu, uint64_t va, uint64_t* len, int acc) {
     int a = acc & 7;
     if (!m || ((acc & RAW) ? !m->prot : !allowed(cpu, m, a))) return NULL;
     uint64_t lo, hi;
-    uint8_t* p = piece(cpu, m, va, &lo, &hi, a == KB_W);
+    bounds(m, (va >> m->bits) - (m->start >> m->bits), &lo, &hi);
+    uint8_t* p = piece_at(cpu, m, va, a == KB_W);
     if (!p) return NULL;
     if (a == KB_W && (m->prot & KB_X))
         marks_write(cpu, m, va, *len < hi - va ? *len : hi - va);
@@ -1004,6 +1108,13 @@ struct kb_mapping* kb_map_bits(
     if (kb_unmap(cpu, s, e - s)) return NULL;
     uint8_t** pieces = calloc((size_t) kb_pieces(s, e, bits), sizeof *pieces);
     if (!pieces) return NULL;
+#ifdef KB_IDENTITY
+    if (ident_map(s, e - s)) {
+        free(pieces);
+        return NULL;
+    }
+    ident_fill(pieces, s, bits, 0, kb_pieces(s, e, bits));
+#endif
     struct kb_mapping* m = add(cpu, s, e, pieces, prot, bits);
     if (!m) free(pieces);
     return m;
@@ -1055,6 +1166,9 @@ static int unflat(struct kb_mapping* m) {
 /** the mapping m, ending at its end, now ends at end (page aligned, above); the
  * new bytes are zero. 0, or -1 when out of memory */
 int kb_grow(struct kb_cpu* cpu, struct kb_mapping* m, uint64_t end) {
+#ifdef KB_IDENTITY
+    if (ident_map(m->end, end - m->end)) return -1;
+#endif
     if (KB_FLAT && m->bits == KB_FLAT_BITS && end - m->start > KB_FLAT &&
         unflat(m))
         return -1;
@@ -1065,7 +1179,15 @@ int kb_grow(struct kb_cpu* cpu, struct kb_mapping* m, uint64_t end) {
         if (!g) return -1;
         memset(g + n0, 0, (size_t) (n1 - n0) * sizeof *g);
         m->pieces = g;
+#ifdef KB_IDENTITY
+        ident_fill(g, m->start, m->bits, n0, n1);
+#endif
     }
+#ifdef KB_IDENTITY
+    m->end = end;
+    changed(cpu);
+    return 0;
+#endif
     uint64_t lo, hi, nhi;
     bounds(m, n0 - 1, &lo, &hi);
     struct kb_mapping grown = *m;
@@ -1142,12 +1264,47 @@ int kb_protect(struct kb_cpu* cpu, uint64_t start, uint64_t len, int prot) {
     return stop < e ? -1 : 0;
 }
 
+/* a constant size per case, so the copy is one move and not a libc call */
+static inline uint64_t host_get(const uint8_t* p, int w) {
+    uint64_t v = 0;
+    switch (w) {
+        case 1: return *p;
+        case 2: memcpy(&v, p, 2); return v;
+        case 4: memcpy(&v, p, 4); return v;
+        case 8: memcpy(&v, p, 8); return v;
+        default: memcpy(&v, p, (size_t) w); return v;
+    }
+}
+
+static inline void host_put(uint8_t* p, uint64_t v, int w) {
+    switch (w) {
+        case 1: *p = (uint8_t) v; return;
+        case 2: memcpy(p, &v, 2); return;
+        case 4: memcpy(p, &v, 4); return;
+        case 8: memcpy(p, &v, 8); return;
+        default: memcpy(p, &v, (size_t) w);
+    }
+}
+
+/* a copy between the stack, the heap and the data keeps three pieces busy, so
+ * the slot is picked by address */
+#define IC_HIT(ic, cpu, va, w)                                                 \
+    ((ic)->host && (ic)->gen == (cpu)->mapgen &&                               \
+     (va) - (ic)->lo <= (ic)->span - (uint64_t) (w))
+
 uint64_t kb_load(struct kb_cpu* cpu, uint64_t va, int w) {
-    return kb_load_ic(cpu, NULL, va, w);
+    struct kb_ic* ic = &cpu->ldc[(va >> 14) & 7];
+    if (IC_HIT(ic, cpu, va, w)) return host_get(ic->host + (va - ic->lo), w);
+    return kb_load_ic(cpu, ic, va, w);
 }
 
 void kb_store(struct kb_cpu* cpu, uint64_t va, uint64_t v, int w) {
-    kb_store_ic(cpu, NULL, va, v, w);
+    struct kb_ic* ic = &cpu->stc[(va >> 14) & 7];
+    if (IC_HIT(ic, cpu, va, w)) {
+        host_put(ic->host + (va - ic->lo), v, w);
+        return;
+    }
+    kb_store_ic(cpu, ic, va, v, w);
 }
 
 /* the first byte of a faulting access the guest cannot reach, on both

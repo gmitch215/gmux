@@ -237,7 +237,10 @@ static int muldiv(struct kb_cpu* cpu, int kind, int w, uint64_t v) {
 /* a forward rep in one go over host memory: up to 1 MiB, cut at the end of
  * either range's piece, or 0 when no whole element is left there; an
  * overlapping movs keeps the element order */
-static uint64_t string_bulk(struct kb_cpu* cpu, int stos, int w, uint64_t n) {
+/* out of line, or every call of string takes its stack frame */
+__attribute__((noinline)) static uint64_t string_bulk(
+    struct kb_cpu* cpu, int stos, int w, uint64_t n
+) {
     uint64_t* r = cpu->r;
     if (n > (1u << 20) / (unsigned) w) n = (1u << 20) / (unsigned) w;
     uint64_t len = n * (uint64_t) w, kd = len, ks = len;
@@ -281,9 +284,19 @@ static int string_one(struct kb_cpu* cpu, int stos, int w, int rep) {
     return 1;
 }
 
-static void string(struct kb_cpu* cpu, int stos, int w, int rep) {
+KB_NOINLINE static void string(struct kb_cpu* cpu, int stos, int w, int rep) {
     uint64_t* r = cpu->r;
     uint64_t n = rep ? r[1] : 1;
+    /* the bulk path costs V8 more than a few elements through the caches */
+    if (n <= 1) {
+        if (n) string_one(cpu, stos, w, rep);
+        return;
+    }
+    if (n <= 4) {
+        for (; n; n--)
+            if (!string_one(cpu, stos, w, rep)) return;
+        return;
+    }
     while (n) {
         uint64_t k = n;
         if (rep && !cpu->df) {
@@ -422,6 +435,12 @@ const uint16_t kb_class[] = {
     /* fcmp writes flags, fcsel reads them: read-all keeps earlier writes */
     [KB_A64V] = KB_K_VECTOR | OPAQUE | KB_K_FLAGS_R,
     [KB_PRIM] = KB_K_CONTROL | OPAQUE | KB_K_FLAGS_R,
+#if KB_SUPER
+    [KB_SUP_MOVI_ADD] = OPAQUE,
+    [KB_SUP_ZEXT_ZEXT] = OPAQUE,
+    [KB_SUP_MOV_MOVI] = OPAQUE,
+    [KB_SUP_ZEXT_MOVI] = OPAQUE,
+#endif
 };
 
 /*
@@ -826,6 +845,32 @@ static void traffic(const struct kb_block* b, int* rd, int* wr) {
 #endif
 
 /* decodes and plans the code at b->pc into b; nonzero when there is none */
+#if KB_SUPER
+/* greedy, left to right: the first op of a pair takes the fused op, the second
+ * keeps its own entry and is skipped. A block a region attached to keeps its
+ * plain ops, which the region's table matched */
+static void kb_super(struct kb_block* b) {
+    #ifdef KB_AOT
+    if (b->aot) return;
+    #endif
+    for (int i = b->resolves; i + 1 < b->n; i++) {
+        struct kb_ins *x = &b->ins[i], *y = &b->ins[i + 1];
+        int op = 0;
+        if (x->op == KB_MOVI && y->op == KB_ADD)
+            op = KB_SUP_MOVI_ADD;
+        else if (x->op == KB_ZEXT && y->op == KB_ZEXT)
+            op = KB_SUP_ZEXT_ZEXT;
+        else if (x->op == KB_MOV && y->op == KB_MOVI)
+            op = KB_SUP_MOV_MOVI;
+        else if (x->op == KB_ZEXT && y->op == KB_MOVI)
+            op = KB_SUP_ZEXT_MOVI;
+        if (!op) continue;
+        x->op = (uint8_t) op;
+        i++;
+    }
+}
+#endif
+
 static int translate_block(struct kb_cpu* cpu, struct kb_block* b) {
     b->codegen = cpu->codegen;
     int bad = cpu->arch == KB_X86   ? kb_x86_block(cpu, b)
@@ -860,6 +905,9 @@ static int translate_block(struct kb_cpu* cpu, struct kb_block* b) {
             b->pcs = p;
     }
     if (!bad) bad = kb_block_ready(cpu, b);
+#if KB_SUPER
+    if (!bad) kb_super(b);
+#endif
     if (bad) {
         free(b->ins);
         free(b->pcs);
@@ -1232,6 +1280,10 @@ static uint64_t step(struct kb_cpu* cpu, struct kb_block* blk) {
     int i;
     for (i = blk->resolves; i < blk->n; i++) {
         struct kb_ins* x = &blk->ins[i];
+#ifdef KB_COUNT
+        kb_count.ops[x->op]++;
+        if (i > blk->resolves) kb_count.pairs[blk->ins[i - 1].op][x->op]++;
+#endif
         switch (x->op) {
             case KB_MOVI: r[x->a] = (uint64_t) x->imm; break;
             case KB_MOV: r[x->a] = B; break;
@@ -1581,6 +1633,31 @@ static uint64_t step(struct kb_cpu* cpu, struct kb_block* blk) {
                 if (kb_prim(cpu, (int) x->imm, &ret) == 1) return ret;
                 break;
             }
+#if KB_SUPER
+            /* the pairs kb_super fuses: the first op's code, then the second's
+             * from the entry after it (pure ops, so no fault or smc to report)
+             */
+            case KB_SUP_MOVI_ADD:
+                r[x->a] = (uint64_t) x->imm;
+                x = &blk->ins[++i];
+                r[x->a] = r[x->b] + r[x->c];
+                break;
+            case KB_SUP_ZEXT_ZEXT:
+                r[x->a] = r[x->b] & mask(x->w);
+                x = &blk->ins[++i];
+                r[x->a] = r[x->b] & mask(x->w);
+                break;
+            case KB_SUP_MOV_MOVI:
+                r[x->a] = r[x->b];
+                x = &blk->ins[++i];
+                r[x->a] = (uint64_t) x->imm;
+                break;
+            case KB_SUP_ZEXT_MOVI:
+                r[x->a] = r[x->b] & mask(x->w);
+                x = &blk->ins[++i];
+                r[x->a] = (uint64_t) x->imm;
+                break;
+#endif
         }
     }
     return blk->next;
@@ -1734,6 +1811,16 @@ void kb_count_report(struct kb_cpu* cpu) {
         if (kb_count.sys[nr])
             fprintf(f, " %d=%llu", nr, (unsigned long long) kb_count.sys[nr]);
     fprintf(f, "\n");
+    for (int a = 0; a < KB_NOPS; a++)
+        for (int b = 0; b < KB_NOPS; b++)
+            if (kb_count.pairs[a][b])
+                fprintf(
+                    f, "pair %d %d %llu\n", a, b,
+                    (unsigned long long) kb_count.pairs[a][b]
+                );
+    for (int a = 0; a < KB_NOPS; a++)
+        if (kb_count.ops[a])
+            fprintf(f, "op %d %llu\n", a, (unsigned long long) kb_count.ops[a]);
     fclose(f);
 }
 #endif
@@ -1810,7 +1897,8 @@ int kb_run(struct kb_cpu* cpu) {
         }
 #endif
 #ifdef KB_AOT
-        int lifted = b->aot && !restart;
+        /* a loop that waits on another thread never leaves a region to yield */
+        int lifted = b->aot && !restart && kb_nthreads == 1;
         if (lifted) KB_SYNC(cpu); /* lifted code keeps the flag bits itself */
         uint64_t next = lifted ? b->aot(cpu, b->pc) : step(cpu, b);
         restart = kb_aot_miss;

@@ -6,8 +6,18 @@
 
 #include "kb.h"
 
-#define STACK_TOP 0x7ffffff00000ull
-#define STACK_SIZE (8ull << 20)
+#ifdef KB_WINDOW
+    #ifndef KB_WINDOW_MMAP
+        #define KB_WINDOW_MMAP (8ull << 20)
+    #endif
+    #define STACK_TOP ((uint64_t) KB_WINDOW)
+    #define STACK_SIZE (2ull << 20)
+    #define MMAP_START ((uint64_t) KB_WINDOW_MMAP)
+#else
+    #define STACK_TOP 0x7ffffff00000ull
+    #define STACK_SIZE (8ull << 20)
+    #define MMAP_START 0x100000000000ull
+#endif
 #define PIE_BASE 0x555555554000ull
 #define LD_BASE 0x7ffff0000000ull /* the dynamic loader, below the stack */
 
@@ -83,6 +93,9 @@ static int lazy_image(
     struct kb_image im = {0};
     struct phdr ph;
     struct stat st;
+#ifdef KB_IDENTITY
+    return 0; /* identity pieces are never filled from the image */
+#endif
     if (cpu->nimages == KB_IMAGES || fstat(fileno(f), &st)) return 0;
     for (int i = 0; i < eh->phnum; i++) {
         if (phdr_at(f, eh, i, &ph)) return 0;
@@ -204,7 +217,7 @@ int kb_load_elf(
         if (e || cpu->arch != arch) return e ? e : -3;
     }
     cpu->brk_start = cpu->brk_end = (im.end + 0xfffull) & ~0xfffull;
-    cpu->mmap_next = 0x100000000000ull;
+    cpu->mmap_next = MMAP_START;
 
     if (!kb_map(
             cpu, STACK_TOP - STACK_SIZE, STACK_SIZE,

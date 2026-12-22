@@ -173,6 +173,92 @@ static inline __attribute__((always_inline)) int aot_muldiv(
     return kb_divide(kind == 7, w, rax, rdx, v);
 }
 
+/* lift.ts's flags: z, n and p are kept as the values they are read from (z is
+   zr == 0, n the top bit of nr, p the parity of pr), so a write whose flags
+   are never read costs a copy of the result; c and v are aot_flags' own */
+struct aot_lf {
+    uint64_t zr, nr;
+    uint8_t pr;
+    int c, v;
+};
+
+#define AOT_LZ(f) ((int) ((f).zr == 0))
+#define AOT_LN(f) ((int) ((f).nr >> 63))
+#define AOT_LP(f) aot_parity((f).pr)
+#define AOT_LF(n, z, c, v, p)                                                  \
+    ((struct aot_lf) {                                                         \
+        (uint64_t) !(z), (uint64_t) (n) << 63, (uint8_t) !(p), (c), (v)        \
+    })
+
+static inline __attribute__((always_inline)) void aot_lflags(
+    struct aot_lf* f, int kind, uint64_t a, uint64_t b, uint64_t r, int w
+) {
+    /* aot_flags on a copy gives c and v; what it computes for z, n and p is
+       dead and folds away */
+    struct aot_fl t = {AOT_LN(*f), AOT_LZ(*f), f->c, f->v, 0};
+    aot_flags(&t, kind, a, b, r, w);
+    f->c = t.c;
+    f->v = t.v;
+    if ((kind == KB_F_SHL || kind == KB_F_SHR || kind == KB_F_SAR ||
+         kind == KB_F_ROL || kind == KB_F_ROR) &&
+        b == 0)
+        return;
+    switch (kind) {
+        case KB_F_MULOV:
+        case KB_F_SETC:
+        case KB_F_ROL:
+        case KB_F_ROR: return;
+        case KB_F_ZERO: f->zr = b & aot_mask(w); return;
+        case KB_F_CNT: f->zr = r & aot_mask(w); return;
+        case KB_F_NZCV:
+            f->zr = (uint64_t) !t.z;
+            f->nr = (uint64_t) t.n << 63;
+            f->pr = (uint8_t) (r & aot_mask(w));
+            return;
+    }
+    r &= aot_mask(w);
+    f->zr = r;
+    f->nr = r << (64 - 8 * w);
+    f->pr = (uint8_t) r;
+}
+
+static inline __attribute__((always_inline)) int aot_lcond(
+    const struct aot_lf* f, int cond
+) {
+    struct aot_fl t = {AOT_LN(*f), AOT_LZ(*f), f->c, f->v, AOT_LP(*f)};
+    return aot_cond(&t, cond);
+}
+
+static inline __attribute__((always_inline)) int aot_lmuldiv(
+    uint64_t* rax, uint64_t* rdx, struct aot_lf* f, int kind, int w, uint64_t v
+) {
+    struct aot_fl t = {0, 0, f->c, f->v, 0};
+    int e = aot_muldiv(rax, rdx, &t, kind, w, v);
+    f->c = t.c;
+    f->v = t.v;
+    return e;
+}
+
+/* one movs (stos 0, from s) or stos (stos 1, of a) element of w bytes to d
+   through kb_load's and kb_store's caches, as run.c's string runs it; 0 with
+   nothing written when either misses, and the caller calls string */
+static inline __attribute__((always_inline)) int aot_str1(
+    struct kb_cpu* cpu, int stos, int w, uint64_t s, uint64_t d, uint64_t a
+) {
+    struct kb_ic* q = &cpu->stc[(d >> 14) & 7];
+    if (!q->host || q->gen != cpu->mapgen || d - q->lo > q->span - (uint64_t) w)
+        return 0;
+    if (!stos) {
+        struct kb_ic* p = &cpu->ldc[(s >> 14) & 7];
+        if (!p->host || p->gen != cpu->mapgen ||
+            s - p->lo > p->span - (uint64_t) w)
+            return 0;
+        memcpy(&a, p->host + (s - p->lo), (size_t) w);
+    }
+    memcpy(q->host + (d - q->lo), &a, (size_t) w);
+    return 1;
+}
+
 /* lift.ts --identity: the host bytes of a guest address. The default is the
    address itself, for a runtime that maps guests at their own addresses
    (-DKB_IDENTITY in mem.c) */
@@ -197,6 +283,15 @@ extern uint8_t kb_window[] __attribute__((visibility("hidden")));
 #ifndef AOT_POLL
     #define AOT_POLL KB_POLL
 #endif
+/* a lift written as several files (--parts): the state lifted code shares is
+   defined in the file with AOT_MAIN and declared in each AOT_PART */
+#if defined(AOT_PART)
+    #define AOT_SHARED extern __attribute__((visibility("hidden")))
+#elif defined(AOT_MAIN)
+    #define AOT_SHARED __attribute__((visibility("hidden")))
+#else
+    #define AOT_SHARED static
+#endif
 /* -DKB_COUNT: moves between lifted blocks and the reads of the pending flag
    among them, and the accesses by kind (printed beside the interpreter's
    counts at exit; not counted under AOT_POLL 3, which polls by fuel) */
@@ -206,8 +301,9 @@ struct aot_stat {
     uint64_t ep_in, ep_slow, ep_back;
     uint64_t win_idx, win_slow, win_fail, reval;
     uint64_t flat_hit, flat_sync, flat_miss;
+    uint64_t str_in, str_call;
 };
-static struct aot_stat aot_stat;
+AOT_SHARED struct aot_stat aot_stat;
     #define AOT_STAT(f, n) (aot_stat.f += (n))
     #define AOT_NOTE(polled) (aot_stat.cont++, aot_stat.polls += (polled))
     #define AOT_NOTE_EP(back) (aot_stat.cont++, aot_stat.ep_back += (back))
@@ -429,6 +525,18 @@ static inline __attribute__((always_inline)) uint8_t* aot_open2(
     return p;
 }
 
+/* a one-piece window's slow path: resolves len bytes at va into q and keeps in
+   *lim how many start offsets past q->lo the cache now serves for len, so the
+   fast path is one compare, va - q->lo < *lim (0 when it serves none) */
+static inline __attribute__((always_inline)) uint8_t* aot_win_at(
+    struct kb_cpu* cpu, struct kb_ic* q, uint64_t* lim, uint64_t va,
+    uint64_t len, int acc
+) {
+    uint8_t* p = kb_host_ic_at(cpu, q, va, len, acc);
+    *lim = q->span >= len ? q->span - len + 1 : 0;
+    return p;
+}
+
 /* the host address of an access at a, w bytes wide, in a two-piece window that
    starts at va (host h0) with its second piece at bd (host h1); NULL when the
    window did not resolve or the access straddles the boundary */
@@ -509,23 +617,32 @@ enum
  *    callee may have written a frame slot through a pointer */
 
 /* -DKB_COUNT: where regions are left, by the guest pc the interpreter resumes
-   at; KATYBUG_EXITS=<n> prints the n most common at exit */
+   at and the region that left; KATYBUG_EXITS=<n> prints the n most common at
+   exit */
 #ifdef KB_COUNT
 struct aot_exit {
     uint64_t pc, n;
+    int from;
 };
-static struct aot_exit aot_exits[1024];
+    #define AOT_EXITS 65536
+AOT_SHARED struct aot_exit aot_exits[AOT_EXITS];
 
-static void aot_exit_at(uint64_t pc) {
-    for (unsigned h = (unsigned) (pc ^ (pc >> 10)) & 1023, k = 0; k < 1024;
-         k++, h = (h + 1) & 1023)
-        if (aot_exits[h].n == 0 || aot_exits[h].pc == pc) {
+static __attribute__((unused)) void aot_exit_at(uint64_t pc, int from) {
+    for (unsigned h = (unsigned) (pc ^ (pc >> 10) ^ ((uint64_t) from << 7)) &
+                      (AOT_EXITS - 1),
+                  k = 0;
+         k < AOT_EXITS; k++, h = (h + 1) & (AOT_EXITS - 1))
+        if (aot_exits[h].n == 0 ||
+            (aot_exits[h].pc == pc && aot_exits[h].from == from)) {
             aot_exits[h].pc = pc;
+            aot_exits[h].from = from;
             aot_exits[h].n++;
             return;
         }
 }
+    #define AOT_COUNT_EXIT(pc, from) aot_exit_at(pc, from)
 
+    #ifndef AOT_PART
 static int aot_exit_order(const void* a, const void* b) {
     const struct aot_exit *x = a, *y = b;
     return x->n < y->n ? 1 : x->n > y->n ? -1 : 0;
@@ -534,15 +651,14 @@ static int aot_exit_order(const void* a, const void* b) {
 __attribute__((destructor)) static void aot_exit_report(void) {
     const char* e = getenv("KATYBUG_EXITS");
     if (!e) return;
-    qsort(aot_exits, 1024, sizeof aot_exits[0], aot_exit_order);
-    for (int i = 0; i < atoi(e) && i < 1024 && aot_exits[i].n; i++)
+    qsort(aot_exits, AOT_EXITS, sizeof aot_exits[0], aot_exit_order);
+    for (int i = 0; i < atoi(e) && i < AOT_EXITS && aot_exits[i].n; i++)
         fprintf(
-            stderr, "katybug exit: %llx %llu\n",
+            stderr, "katybug exit: %llx %llu from %d\n",
             (unsigned long long) aot_exits[i].pc,
-            (unsigned long long) aot_exits[i].n
+            (unsigned long long) aot_exits[i].n, aot_exits[i].from
         );
 }
-    #define AOT_COUNT_EXIT(pc) aot_exit_at(pc)
 
 __attribute__((destructor)) static void aot_stat_report(void) {
     const char* path = getenv("KATYBUG_COUNT");
@@ -572,10 +688,16 @@ __attribute__((destructor)) static void aot_stat_report(void) {
         (unsigned long long) aot_stat.flat_sync,
         (unsigned long long) aot_stat.flat_miss
     );
+    fprintf(
+        f, "katybug str: in %llu call %llu\n",
+        (unsigned long long) aot_stat.str_in,
+        (unsigned long long) aot_stat.str_call
+    );
     fclose(f);
 }
+    #endif
 #else
-    #define AOT_COUNT_EXIT(pc) ((void) 0)
+    #define AOT_COUNT_EXIT(pc, from) ((void) 0)
 #endif
 
 #ifdef KB_COUNT

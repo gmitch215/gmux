@@ -11,7 +11,20 @@ movsq rsi 4096
 movsq kept 85
 faults 3
 aaaaaaaaaaaaaaaa
+movsq overlap 3 1115
+movsq 3 rcx 1
+movsq 3 rsi 4096
+movsq 3 kept 85
+movsq 0 8
+movsq 1 7
+stosq 2 103
+stosb into the unmapped page 1
+its neighbours 4
 stosb over a newer mapping 18
+stosb after mprotect 14
+its addr 0
+movsb after munmap 26
+its addr 4096
 copied sum 18677760
 filled 3
 walk rip at the load 1

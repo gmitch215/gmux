@@ -1,9 +1,3 @@
-/* kb_cksum_fast against the slice-by-8 kernel over a table built the way
- * coreutils' cksum.c builds crctab: every length of 0 to 300 groups of 8 bytes
- * from several start values and offsets, and some long buffers; kb_cksum_canon
- * on the table, on one entry changed in each row's first and last place, and on
- * a table whose rows are all the same. Prints the step in use.
- * usage: cksum-fold (exit 0 when every check holds) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

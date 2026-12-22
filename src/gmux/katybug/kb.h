@@ -358,6 +358,9 @@ struct kb_cpu {
     int lz, lz_w;
     uint64_t lz_b, lz_c, lz_r;
     int df; /* x86 direction flag: string ops go down when set */
+    /* the pieces kb_load and kb_store reached, one slot per 16 KiB of address
+     * space modulo 8, for the helpers that have no inline cache of their own */
+    struct kb_ic ldc[8], stc[8];
     int arch;
     int exited, status;
     struct kb_mapping
@@ -756,6 +759,12 @@ extern int kb_syscalled;
  * count, to <dir>/<pid>.hot */
 void kb_hot_dump(struct kb_cpu* cpu);
 #endif
+/* the fused pairs of KB_SUPER take codes above KB_PRIM, so the op counters need
+ * room for them */
+#ifndef KB_SUPER
+    #define KB_SUPER 1
+#endif
+#define KB_NOPS (KB_PRIM + 1 + 4 * KB_SUPER)
 #ifdef KB_COUNT
 /* -DKB_COUNT with KATYBUG_COUNT=<file>: guest-state traffic and mapping checks,
  * appended to the file at exit (lifted regions add theirs through aot.h) */
@@ -776,6 +785,8 @@ struct kb_count {
        cpuid, indirect jumps and trace side exits taken or not */
     uint64_t rd_fs, rd_cpuid, ijmp, exits;
     uint64_t bump_map, bump_sig;
+    /* the interpreter's ops run, and adjacent pairs within a block (step) */
+    uint64_t ops[KB_NOPS], pairs[KB_NOPS][KB_NOPS];
 };
 extern struct kb_count kb_count;
 void kb_count_report(struct kb_cpu* cpu);
@@ -892,6 +903,17 @@ void kb_put(struct kb_emit* e, int op, int w, int a, int b, int c, int64_t imm);
 #ifndef KB_FUSE
     #define KB_FUSE 1
 #endif
+/* -DKB_SUPER=1: adjacent pure op pairs run as one dispatch in step (kb_super,
+ * run.c); blocks a region attaches to keep their plain ops */
+#if KB_SUPER
+enum kb_super
+{
+    KB_SUP_MOVI_ADD = KB_PRIM + 1,
+    KB_SUP_ZEXT_ZEXT,
+    KB_SUP_MOV_MOVI,
+    KB_SUP_ZEXT_MOVI,
+};
+#endif
 #define KB_FUSE_MAX 4
 /* -DKB_CHAIN=0: every block looked up in the cache instead of through its
  * predecessor's link (run.c next_block) */
@@ -924,8 +946,9 @@ void kb_fuse_done(struct kb_block* b, struct kb_fuse* f, uint64_t end);
 void kb_persist_load(struct kb_cpu* cpu, const char* elf);
 int kb_persist_take(struct kb_cpu* cpu, struct kb_block* b);
 void kb_persist_save(struct kb_cpu* cpu);
-uint8_t* kb_persist_pack(
-    struct kb_cpu* cpu, size_t* n, int (*want)(uint64_t pc)
+int kb_persist_pack(
+    struct kb_cpu* cpu, int (*want)(uint64_t pc), uint64_t* at, uint8_t** out,
+    size_t* n
 );
 void kb_persist_adopt(struct kb_cpu* cpu, uint8_t* blob, size_t n);
 uint64_t kb_code_hash(struct kb_cpu* cpu, const struct kb_block* b, int* ok);

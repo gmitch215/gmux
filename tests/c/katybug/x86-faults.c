@@ -2,6 +2,7 @@
 
 #define NR_WRITE 1
 #define NR_MMAP 9
+#define NR_MPROTECT 10
 #define NR_MUNMAP 11
 #define NR_SIGACTION 13
 #define NR_EXIT 60
@@ -210,12 +211,57 @@ void rep_main(void) {
     put(o);
     put("\n");
 
+    /* up to four elements: overlap, a fault on the last, rcx 0 and 1 */
+    long ov[5] = {1, 2, 3, 4, 5};
+    rep_movs(8, ov + 1, ov, 3);
+    line("movsq overlap 3", ov[1] * 1000 + ov[2] * 100 + ov[3] * 10 + ov[4]);
+    for (int i = 0; i < 8; i++) dst[i] = 0x55;
+    rep_movs(8, dst, base + 4096 - 16, 3);
+    line("movsq 3 rcx", f_rcx);
+    line("movsq 3 rsi", f_rsi - (long) base);
+    line("movsq 3 kept", dst[2]);
+    long z[2] = {7, 8};
+    rep_movs(8, z + 1, z, 0);
+    line("movsq 0", z[1]);
+    rep_movs(8, z + 1, z, 1);
+    line("movsq 1", z[1]);
+    rep_stos(8, dst, 9, 2);
+    line("stosq 2", dst[0] + dst[1] + dst[2]);
+
+    /* an unmapped page between two mappings that were just used */
+    char* h = (char*) 0x7e0000200000;
+    for (int i = 0; i < 3; i++)
+        sys6(NR_MMAP, (long) (h + i * 8192), 4096, 3, MAP_FIXED_ANON, -1, 0);
+    for (int i = 0; i < 3; i++) h[i * 8192] = (char) (i + 1);
+    sys(NR_MUNMAP, (long) (h + 8192), 4096, 0);
+    long before = faults;
+    rep_stos(1, h + 8192, 5, 1);
+    line("stosb into the unmapped page", faults - before);
+    line("its neighbours", h[0] + h[2 * 8192]);
+
     /* a newer mapping inside the range takes its part of a stos */
     char* m = (char*) 0x7e0000100000;
     sys6(NR_MMAP, (long) m, 4 * 4096, 3, MAP_FIXED_ANON, -1, 0);
     sys6(NR_MMAP, (long) (m + 4096), 4096, 3, MAP_FIXED_ANON, -1, 0);
     rep_stos(1, m, 9, 4 * 4096);
     line("stosb over a newer mapping", m[4096] + m[4 * 4096 - 1]);
+
+    /* one element where the last string op went, after that page lost its
+       rights or its mapping */
+    char* c = (char*) 0x7e0000300000;
+    sys6(NR_MMAP, (long) c, 8192, 3, MAP_FIXED_ANON, -1, 0);
+    c[4096] = 6;
+    rep_stos(1, c, 4, 1);
+    rep_movs(1, dst, c + 4096, 1);
+    sys(NR_MPROTECT, (long) c, 4096, 1);
+    sys(NR_MUNMAP, (long) (c + 4096), 4096, 0);
+    before = faults;
+    rep_stos(1, c, 5, 1);
+    line("stosb after mprotect", (faults - before) * 10 + c[0]);
+    line("its addr", f_addr - (long) c);
+    rep_movs(1, dst + 1, c + 4096, 1);
+    line("movsb after munmap", (faults - before) * 10 + dst[0]);
+    line("its addr", f_addr - (long) c);
 
     /* 3 MiB: stos a pattern, copy it, sum it */
     long big = 3 << 20;
