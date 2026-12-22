@@ -11,7 +11,8 @@ in=${1:?usage: scripts/wasm/instrument.sh <program.wasm> <instrumented.wasm> [pl
 out=${2:?}
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
-wasm2wat --enable-threads --enable-exceptions --enable-multi-memory --generate-names "$in" -o "$tmp/in.wat"
+# deep blocks indent a large module's text past node's 512 MB string limit, so flatten the indent
+wasm2wat --enable-threads --enable-exceptions --enable-multi-memory --generate-names "$in" | sed -E 's/^ {5,}/    /' > "$tmp/in.wat"
 # GMUX_NO_FUEL=1 exists to measure the checks' cost, not to ship without them
 if [ "${GMUX_NO_FUEL:-}" = 1 ]; then cp "$tmp/in.wat" "$tmp/fuel.wat"; else
 	"$here/../ts" "$here/fuel-pass.ts" "$tmp/in.wat" "$tmp/fuel.wat" > /dev/null
@@ -21,7 +22,7 @@ if [ "${GMUX_NO_STACK_CHECK:-}" = 1 ]; then cp "$tmp/fuel.wat" "$tmp/stack.wat";
 	"$here/../ts" "$here/stack-pass.ts" "$tmp/fuel.wat" "$tmp/stack.wat" > /dev/null
 fi
 keep=_start,__libc_clone_callback,__libc_handle_signal,__set_tls_base,__get_tls_base,__c_longjmp
-keep+=,__wasm_apply_data_relocs,__wasm_apply_tls_relocs,__wasm_apply_global_relocs,__wasm_call_ctors,__gmux_set_stack_limits
+keep+=,__wasm_apply_data_relocs,__wasm_apply_tls_relocs,__wasm_apply_global_relocs,__wasm_call_ctors,__gmux_ctors_late,__gmux_set_stack_limits
 # GMUX_KEEP_EXPORTS=a,b keeps more (a rig reading its own counters)
 keep+=${GMUX_KEEP_EXPORTS:+,$GMUX_KEEP_EXPORTS}
 # a program that calls dlopen keeps its exports (side modules link against them), and a side

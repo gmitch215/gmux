@@ -202,6 +202,17 @@ export class DlProcess {
 		return this.error;
 	}
 
+	/** whether nothing was ever loaded or refused here and the process lives in this memory, so a new image at its data start can take it over */
+	pristine(memory: WebAssembly.Memory): boolean {
+		return (
+			this.memory === memory &&
+			this.next === 1 &&
+			!this.libs.length &&
+			!this.slots.length &&
+			!this.error
+		);
+	}
+
 	/** checks the bytes and reports what the library needs: memory size and alignment, table size */
 	prepare(bytes: Uint8Array): (DylinkInfo & { hash: string }) | null {
 		const info = dylinkInfo(bytes);

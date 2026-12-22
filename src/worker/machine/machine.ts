@@ -98,9 +98,18 @@ export interface MachineOptions {
 	 * using: a finished process's instance goes back and is reset for the next exec of its program
 	 * (globals, relocations, TLS base, pristine data). 0 turns it off; the default is 8. Needs
 	 * `sharedKernel`; nothing pooled is saved by a checkpoint. An asyncified or evacuable share build
-	 * is pooled too, once its process has ended with no asyncify state or unwinding flag left
+	 * is pooled too, once its process has ended with no asyncify state or unwinding flag left. A
+	 * fork child of an evacuable build keeps its instance and its own memory in the same way (up to
+	 * three pairs idle for each program, as many as the most children alive at once lately, the
+	 * previous child's bytes zeroed before the next one starts), and 0 turns that off as well
 	 */
 	recycleInstances?: number;
+	/**
+	 * the most bytes of memory all idle fork-child pairs hold together, counted at each memory's size
+	 * (the platform charges grown memory, resident or not); a pair past it is dropped, oldest first.
+	 * Default 64 MiB, three pairs of bash at 4,096 pages (16 MiB on Cloudflare, see `forkPoolDefaults`); 0 keeps no pair
+	 */
+	recyclePoolBytes?: number;
 	/**
 	 * instances of each recyclable share build made ahead while the pump has nothing to run, up to
 	 * this many idle per build (and no more than `recycleInstances`), so an exec after a pause finds
@@ -185,6 +194,18 @@ export interface MachineOptions {
 	/** how far the kernel's clock moves per scheduling decision when the host clock does not */
 	stepNs?: bigint;
 	/**
+	 * the kernel's clock counts the machine's own work (steps, syscall charges, the host time a user
+	 * slice or a pump iteration took beyond what it counted) and its idle waits; host time enters only
+	 * across a gap between runs, and the lag a busy run builds is slewed away during idle waits. Without
+	 * it (the default) every run start catches the clock up to the host's
+	 */
+	virtualClock?: boolean;
+	/**
+	 * with `virtualClock`: how much faster than host time an idle wait may run the clock to recover
+	 * its lag, as a multiple of the host time slept (1 is twice as fast). Default 1
+	 */
+	slew?: number;
+	/**
 	 * one vmlinux instance for every task, switching the task's mutable globals at each park and
 	 * resume; needs a vmlinux that exports them (scripts/export-globals.ts)
 	 */
@@ -205,6 +226,16 @@ export interface MachineOptions {
 	 * Without it (and without `restoreFiles`) programs call the kernel directly
 	 */
 	fileSync?: (file: SyncedFile) => Promise<void>;
+	/**
+	 * a program's fsync, fdatasync, sync, MS_SYNC msync and synchronous write return only after a
+	 * checkpoint taken at or after them: the call's task parks outside the hook, the pump stops at
+	 * `barrierReady`, and the host checkpoints and resumes the machine, whose rebuild releases the task
+	 * with the call's result. The files are in the checkpoint's memory, so `fileSync` is not called.
+	 * The machine needs a host that checkpoints it (the keeper); alone, a waiting task never returns
+	 */
+	barrier?: boolean;
+	/** a barrier's task came back; the ms of machine time it waited, checkpoint included */
+	barrierReleased?: (ms: number) => void;
 	/**
 	 * for `Machine.restore`: files synced after the snapshot was taken, written into the machine at
 	 * the first syscall any program makes, before that syscall runs
@@ -303,6 +334,8 @@ export interface SavedRunner {
 	signal?: HandlerStacks | null;
 	/** the kernel released it while it still had a turn in the ready queue to take */
 	released?: boolean;
+	/** parked at a barrier: the result of its finished call, and the machine time it began waiting */
+	barrier?: { result: number; at: string };
 }
 
 /** a signal handler parked on its own stack, in a snapshot */
@@ -364,6 +397,10 @@ export interface Snapshot {
 const IRQ_CPU = 1;
 const SCRATCH_PAGES = 32;
 const STACK_BYTES = (SCRATCH_PAGES / 2) * 0x10000;
+const SLICE_CAP_NS = 20_000_000n;
+// kernel steps are timed in windows of this much host time, and the middle of the last STEP_WINDOWS counts
+const STEP_WINDOW_NS = 8_000_000n;
+const STEP_WINDOWS = 5;
 
 // vmlinux's only mutable globals; everything else a task needs is in linear memory
 const TASK_GLOBALS = ['gmux_sp', 'gmux_tls', 'gmux_current', 'gmux_usp', 'gmux_utls'];
@@ -374,6 +411,9 @@ const SYS_RT_SIGACTION = 134;
 const SYS_RT_SIGPROCMASK = 135;
 const SYS_GETPID = 172;
 const SYS_GETTID = 178;
+const SYS_CLOCK_NANOSLEEP_TIME64 = 407;
+/** how long a task waiting at a barrier sleeps in the kernel before it looks again */
+const BARRIER_SLEEP_NS = 1_000_000n;
 const SYS_CLONE = 220;
 const SYS_EXECVE = 221;
 const RECYCLE_DEFAULT = 8;
@@ -438,6 +478,12 @@ const SIGSEGV = 11;
 const SIGCHLD = 17;
 // the mapping a forking program's frames spill into, one per process
 const FORK_SPILL = 1 << 20;
+// idle fork-child pairs per program and the bytes all of them may hold; a Cloudflare isolate charges each pair
+export function forkPoolDefaults(agent: string | undefined) {
+	if (agent === 'Cloudflare-Workers') return { pairs: 1, bytes: 16 << 20 };
+	return { pairs: 3, bytes: 64 << 20 };
+}
+const hostAgent = () => (typeof navigator === 'undefined' ? undefined : navigator.userAgent);
 // copies of open digests a task has made for fork children that have not claimed them yet
 const MAX_DIGEST_TICKETS = 16;
 // host digests one task may hold open; each is host memory outside the machine's maximum
@@ -450,6 +496,7 @@ const MAX_INFLATE_FEED = 4 << 20;
 // the unit a stream is kept and handed back in, and the size of the pieces it is stored in
 const INFLATE_WINDOW = 32768;
 const INFLATE_PIECE = 1 << 20;
+const INFLATE_PROBE = new Uint8Array(1);
 
 /** a deflate stream the host decodes ahead of the program, kept in windows with the input each took */
 class InflateStream {
@@ -480,12 +527,21 @@ class InflateStream {
 		let pos = 0;
 		try {
 			for (;;) {
-				const room = INFLATE_WINDOW - (this.length % INFLATE_WINDOW);
-				if (this.length + room > limit) return ((this.failed = true), -2);
-				const index = Math.floor(this.length / INFLATE_PIECE);
-				const piece = (this.pieces[index] ??= new Uint8Array(INFLATE_PIECE));
-				const at = this.length % INFLATE_PIECE;
-				const r = this.decoder.step(input.subarray(pos), piece.subarray(at, at + room));
+				const room = Math.min(
+					INFLATE_WINDOW - (this.length % INFLATE_WINDOW),
+					limit - this.length
+				);
+				// at the limit a one byte probe tells the end of the stream from more output
+				const probe = room <= 0;
+				let out: Uint8Array = INFLATE_PROBE;
+				if (!probe) {
+					const index = Math.floor(this.length / INFLATE_PIECE);
+					const piece = (this.pieces[index] ??= new Uint8Array(INFLATE_PIECE));
+					const at = this.length % INFLATE_PIECE;
+					out = piece.subarray(at, at + room);
+				}
+				const r = this.decoder.step(input.subarray(pos), out);
+				if (probe && r.written) return ((this.failed = true), -2);
 				pos += r.read;
 				this.taken += r.read;
 				this.length += r.written;
@@ -493,7 +549,8 @@ class InflateStream {
 				if (r.written && this.length % INFLATE_WINDOW === 0) this.marks.push(this.taken);
 				if (r.ended) return ((this.ended = true), 1);
 				// a decoder that stops with room and input left is stuck, not waiting
-				if (r.written < room) return pos < input.length ? ((this.failed = true), -1) : 0;
+				if (r.written < out.length)
+					return pos < input.length ? ((this.failed = true), -1) : 0;
 			}
 		} catch {
 			return ((this.failed = true), -1);
@@ -522,10 +579,16 @@ interface Fork {
 	top: number;
 	sp: number;
 	entry: 'start' | 'clone';
-	/** the parent's exported mutable globals (scripts/wasm/export-globals.ts) */
-	globals: [string, number][];
+	/** the parent's exported mutable globals (scripts/wasm/export-globals.ts), their values in `globalList` order */
+	globals: number[];
 	segments?: { low: number; high: number }[];
 	segment?: number;
+	/** the idle pair its child's mm took from the pool */
+	pooled?: ForkPooled;
+	/** the parent's mm, read when the first mapping is copied */
+	parentMm?: number;
+	/** the mapping the frames spilled into, which the child's own forks spill into too */
+	spill?: number;
 }
 
 interface Vfork {
@@ -573,6 +636,8 @@ interface Runner {
 	sharedSaved?: number[] | null;
 	/** the pooled instance its program runs on, which goes back to the pool when the program ends */
 	recycled?: Pooled | null;
+	/** the instance and memory pair a fork child runs on, which go back to the pool once its program and its mm are both gone */
+	forkProgram?: ForkPooled | null;
 	/** the running user program, for signal delivery */
 	program: {
 		exports: Record<string, any>;
@@ -614,6 +679,8 @@ interface Runner {
 	tag?: number;
 	/** inside the syscall router's host hook, whose JS frame a checkpoint cannot carry */
 	syncing?: boolean;
+	/** parked at a barrier: the result of the call it finished, and when it began waiting */
+	barrier?: { result: number; at: bigint };
 	/** its frames are spilling for a fork */
 	forking?: boolean;
 	/** what the re-issued __gmux_fork of its resumed frames returns: the child's pid, or 0 in the child */
@@ -666,6 +733,10 @@ interface ModuleFacts {
 	guard: boolean;
 	/** a share build whose instance a finished process can hand to the next one */
 	recyclable: boolean;
+	/** the exported mutable globals a fork copies, in export order */
+	globals: string[];
+	/** the program runs its own constructors from _start, after libc's init */
+	lateCtors: boolean;
 }
 
 const FACTS = new WeakMap<WebAssembly.Module, ModuleFacts>();
@@ -718,10 +789,17 @@ function moduleFacts(module: WebAssembly.Module): ModuleFacts {
 			// none are left: asyncify's state for one, gmux_fp and gmux_unwinding for the other
 			(!exports.some((e) => e.name.startsWith('asyncify_')) ||
 				named.has('asyncify_get_state')) &&
-			(!named.has('gmux_ckpt') || (named.has('gmux_fp') && named.has('gmux_unwinding')))
+			(!named.has('gmux_ckpt') || (named.has('gmux_fp') && named.has('gmux_unwinding'))),
+		globals: exports.filter((e) => /^gmux_g\d+$/.test(e.name)).map((e) => e.name),
+		lateCtors: named.has('__gmux_ctors_late')
 	};
 	FACTS.set(module, facts);
 	return facts;
+}
+
+/** an instance's exported globals that a fork copies, named once per module */
+function globalsOf(module: WebAssembly.Module, exports: Record<string, any>) {
+	return moduleFacts(module).globals.map((k) => exports[k] as WebAssembly.Global);
 }
 
 function shareable(module: WebAssembly.Module): boolean {
@@ -757,6 +835,35 @@ interface Pooled {
 	asyncState: (() => number) | null;
 }
 
+/** the union of from and to pairs: sorted, with spans that overlap or touch joined */
+function joinSpans(spans: number[]): number[] {
+	const pairs: [number, number][] = [];
+	for (let i = 0; i < spans.length; i += 2)
+		if (spans[i + 1]! > spans[i]!) pairs.push([spans[i]!, spans[i + 1]!]);
+	pairs.sort((a, b) => a[0] - b[0]);
+	const out: number[] = [];
+	for (const [from, to] of pairs) {
+		if (out.length && from <= out[out.length - 1]!)
+			out[out.length - 1] = Math.max(out[out.length - 1]!, to);
+		else out.push(from, to);
+	}
+	return out;
+}
+
+/** from and to pairs with the range from..to taken out */
+function cutSpans(spans: number[], from: number, to: number): number[] {
+	const out: number[] = [];
+	for (let i = 0; i < spans.length; i += 2) {
+		const [a, b] = [spans[i]!, spans[i + 1]!];
+		if (b <= from || a >= to) out.push(a, b);
+		else {
+			if (a < from) out.push(a, from);
+			if (b > to) out.push(to, b);
+		}
+	}
+	return out;
+}
+
 /** the state a recycled unwinding build has beyond its gmux_g globals, read right after instantiation */
 function unwindState(exports: Record<string, any>) {
 	const fp = (exports.gmux_fp as WebAssembly.Global | undefined) ?? null;
@@ -766,6 +873,29 @@ function unwindState(exports: Record<string, any>) {
 		unwinding: (exports.gmux_unwinding as WebAssembly.Global | undefined) ?? null,
 		asyncState: (exports.asyncify_get_state as (() => number) | undefined) ?? null
 	};
+}
+
+/** a fork child's instance with the private memory it was made over, reused for a later fork of the same program */
+interface ForkPooled {
+	module: WebAssembly.Module;
+	memory: WebAssembly.Memory;
+	exports: Record<string, any>;
+	stackPointer: WebAssembly.Global;
+	loader: DlProcess;
+	dl: DlView;
+	dataStart: number;
+	tableStart: number;
+	fp: WebAssembly.Global | null;
+	unwinding: WebAssembly.Global | null;
+	asyncState: (() => number) | null;
+	/** the mm the memory serves */
+	mm: number;
+	/** its child task has started, its program has ended, and its mm is forgotten */
+	started: boolean;
+	ended: boolean;
+	gone: boolean;
+	/** when it was kept, to drop the oldest first */
+	age?: number;
 }
 
 interface Template {
@@ -810,6 +940,7 @@ function tableEntries(module: WebAssembly.Module): number {
 
 /** a trap in wasm code, or its stack running out; not an error the host threw */
 function isFault(error: unknown): boolean {
+	if (HOST_TRAPS.has(error)) return false;
 	if (error instanceof WebAssembly.RuntimeError) return true;
 	return error instanceof RangeError && /call stack size/.test(error.message);
 }
@@ -829,25 +960,46 @@ export function statxHash(mem: Uint8Array, at: number, view: number, flags: numb
 	return null;
 }
 
-class Trap extends Error {
-	readonly kind: string;
-	constructor(kind: string) {
-		super(`host trap ${kind}`);
-		this.kind = kind;
+// (module (func (export "t") unreachable))
+const TRAP_MODULE = new Uint8Array([
+	0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 0x74, 0, 0, 10, 5,
+	1, 3, 0, 0, 0x0b
+]);
+// workerd compiles from bytes at startup only, and its types hide the constructor
+const compile = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module;
+const trap = new WebAssembly.Instance(new compile(TRAP_MODULE)).exports.t as () => void;
+
+// the host ends a guest's control flow by throwing one of these into its stack; V8 keeps a trap's
+// error out of every wasm handler (a catch_all, a C++ cleanup or noexcept pad), also when JS throws it again
+function trapWith(message: string): WebAssembly.RuntimeError {
+	try {
+		trap();
+	} catch (error) {
+		(error as Error).message = message;
+		return error as WebAssembly.RuntimeError;
 	}
+	throw new Error('unreachable did not trap');
 }
 
-/**
- * thrown into the parked stack of a task the kernel released, which nothing will resume: V8 keeps a
- * suspended stack and every instance on it, so a stack left parked is memory an exited process never
- * gives back
- */
-class Abandoned extends Error {}
+const hostTrap = (kind: string) => trapWith(`host trap ${kind}`);
 
 // thrown for every exec, signal return and released task; a fresh Error would capture a stack each time
-const RELOAD_PROGRAM = new Trap('reload_program');
-const SIGNAL_RETURN = new Trap('signal_return');
-const ABANDONED = new Abandoned();
+const RELOAD_PROGRAM = hostTrap('reload_program');
+const SIGNAL_RETURN = hostTrap('signal_return');
+const PANIC = hostTrap('panic');
+// thrown into the parked stack of a task the kernel released, which nothing will resume: V8 keeps a
+// suspended stack and every instance on it, so a stack left parked is memory an exited process never gives back
+const ABANDONED = hostTrap('abandoned');
+const HOST_TRAPS = new Set<unknown>([RELOAD_PROGRAM, SIGNAL_RETURN, PANIC, ABANDONED]);
+
+// an exception that escaped a guest names the tags its program exports, since its own text says only what it is
+function crashText(error: unknown, exports: Record<string, any> | undefined): string {
+	if (!(error instanceof WebAssembly.Exception)) return String((error as Error)?.stack ?? error);
+	const tags = Object.entries(exports ?? {})
+		.filter(([, tag]) => tag instanceof WebAssembly.Tag && (error as any).is(tag))
+		.map(([name]) => name);
+	return `WebAssembly.Exception of tag ${tags.join(', ') || 'none the program exports'}`;
+}
 
 /** counters the host keeps while a machine runs */
 export interface MachineStats {
@@ -896,6 +1048,14 @@ export interface MachineStats {
 	recycledStarts: number;
 	/** finished processes' instances kept for the next exec of their program */
 	recycleReturns: number;
+	/** fork children that took an idle instance and memory, and pairs kept for the next fork of their program */
+	forkRecycledStarts: number;
+	forkRecycleReturns: number;
+	/** idle pairs dropped for the byte cap or the pair limit */
+	forkRecycleEvictions: number;
+	/** bytes the host copied into a fork child's memory as it got its mappings, and bytes zeroed in a pooled memory before its next child */
+	forkMappedBytes: number;
+	forkScrubbedBytes: number;
 	/** finished processes' instances left out of the pool, by reason */
 	recycleRefused: {
 		parked: number;
@@ -931,6 +1091,8 @@ export interface MachineStats {
 	pumpSteps: number;
 	/** `sleep` calls the pump made: yields every `yieldEvery` steps and waits for a timer */
 	hostSleeps: number;
+	/** the share of host time the clock adds beyond what it counted, in 1/65536, from the recent pump iterations (virtualClock) */
+	stepRate: number;
 	/** the kernel's reaches into another process's pages (`wasm_user_touch`) */
 	userTouches: number;
 	/** executables the registry did not hold, by hash and size */
@@ -1038,6 +1200,11 @@ export class Machine {
 		dataZeroedBytes: 0,
 		recycledStarts: 0,
 		recycleReturns: 0,
+		forkRecycledStarts: 0,
+		forkRecycleReturns: 0,
+		forkRecycleEvictions: 0,
+		forkMappedBytes: 0,
+		forkScrubbedBytes: 0,
 		recycleRefused: {
 			parked: 0,
 			checkpointed: 0,
@@ -1061,6 +1228,7 @@ export class Machine {
 		consoleDrainPeak: 0,
 		pumpSteps: 0,
 		hostSleeps: 0,
+		stepRate: 0,
 		userTouches: 0,
 		unknownExecutables: [],
 		dlMisses: [],
@@ -1118,6 +1286,8 @@ export class Machine {
 	private unwound: (() => void) | null = null;
 	/** where the syscall router sends a call (router.ts), when the host watches file syncs */
 	private route: WebAssembly.Global | null = null;
+	/** what `route` holds: a write to the global crosses into the engine, so setRoute skips one that changes nothing */
+	private routeNow = 0;
 	/** files a restore still has to write back, and the task writing them */
 	private pendingFiles: SyncedFile[] | null = null;
 	private applying: Runner | null = null;
@@ -1165,6 +1335,7 @@ export class Machine {
 			);
 		if (
 			options.fileSync ||
+			options.barrier ||
 			options.restoreFiles?.length ||
 			options.syscallCache ||
 			options.countSyscalls
@@ -1173,10 +1344,8 @@ export class Machine {
 				throw new Error(
 					'fileSync, restoreFiles, syscallCache and countSyscalls need MachineOptions.runtime'
 				);
-			this.route = new WebAssembly.Global(
-				{ value: 'i32', mutable: true },
-				options.countSyscalls ? ROUTE_HOOK : ROUTE_WATCH
-			);
+			this.routeNow = options.countSyscalls ? ROUTE_HOOK : ROUTE_WATCH;
+			this.route = new WebAssembly.Global({ value: 'i32', mutable: true }, this.routeNow);
 		}
 		if (options.syscallCache) {
 			// the hit path counts in the table's header
@@ -1238,6 +1407,89 @@ export class Machine {
 		const host = this.hostNs();
 		if (host > this.clock) this.clock = host;
 		return this.clock;
+	}
+
+	/** the host time at which the last run returned; null before the first run and after a restore */
+	private pumpEnd: bigint | null = null;
+
+	/** the host time at which the step now running resumed */
+	private sliceStart = 0n;
+
+	/**
+	 * a run start. The time since the last run returned is a gap the machine was not asked to run in,
+	 * so the clock takes it whole, plus the lag the last run left, by at most `slew` times the gap
+	 */
+	private resumeClock() {
+		if (!this.virtual || this.pumpEnd === null) {
+			this.syncClock();
+			return;
+		}
+		const host = this.hostNs();
+		if (host <= this.pumpEnd) return;
+		const gap = host - this.pumpEnd;
+		const lag = this.pumpEnd - this.clock;
+		const room = (gap * this.slewK()) / 1024n;
+		this.clock += gap + (lag <= 0n ? 0n : lag < room ? lag : room);
+	}
+
+	/** the slew ratio in 1/1024ths */
+	private slewK(): bigint {
+		return BigInt(Math.round((this.options.slew ?? 1) * 1024));
+	}
+
+	private get virtual(): boolean {
+		return this.options.virtualClock === true;
+	}
+
+	/** host time for timing a step: microseconds where hostNs has whole milliseconds, no offset */
+	private fineNs(): bigint {
+		return this.options.now
+			? this.options.now()
+			: BigInt(Math.round(performance.now() * 1000)) * 1000n;
+	}
+
+	/** a user loop ran out of fuel: the host time its slice took is cpu time, up to a stall's worth */
+	private chargeSlice() {
+		const ran = this.fineNs() - this.sliceStart - (this.options.stepNs ?? 50_000n);
+		if (ran > 0n) this.clock += ran < SLICE_CAP_NS ? ran : SLICE_CAP_NS;
+	}
+
+	/** the host time and kernel clock at the top of the pump iteration that ran a task and has not been timed; null if none */
+	private iterHost: bigint | null = null;
+	private iterClock = 0n;
+	/** the share of host time the clock fell short in each of the last few windows of iterations, in 1/65536 */
+	private windows: bigint[] = [];
+	private windowHost = 0n;
+	private windowShort = 0n;
+	/** the middle of those: the share of an iteration's host time added to the clock beyond what it counted */
+	private stepRate = 0n;
+
+	/**
+	 * the next pump iteration starts. If the last one ran a task, the host time since it began, less what the
+	 * clock counted in it, is how far the clock fell short of the host (a kernel step costs more than its
+	 * charge, a busy host takes the core in slices, and the loop's own work and the caller's `until` are time
+	 * too). That share of host time is measured over windows of iterations, and the middle of the last few
+	 * windows is added to every iteration in proportion to its time (up to a stall's worth), so a host that is
+	 * slow throughout is charged and a stall on a host that is otherwise on time is not
+	 */
+	private sampleIteration(host: bigint) {
+		const last = this.iterHost;
+		if (last === null) return;
+		this.iterHost = null;
+		const took = host - last;
+		if (took <= 0n) return;
+		this.windowHost += took;
+		this.windowShort += took - (this.clock - this.iterClock);
+		this.clock += ((took < SLICE_CAP_NS ? took : SLICE_CAP_NS) * this.stepRate) >> 16n;
+		if (this.windowHost < STEP_WINDOW_NS) return;
+		const short = this.windowShort > 0n ? this.windowShort : 0n;
+		this.windows.push((short << 16n) / this.windowHost);
+		if (this.windows.length > STEP_WINDOWS) this.windows.shift();
+		this.windowHost = this.windowShort = 0n;
+		if (this.windows.length < 3) return;
+		const sorted = [...this.windows].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+		this.stepRate = sorted[sorted.length >> 1]!;
+		this.stats.stepRate = Number(this.stepRate);
 	}
 
 	private now(): bigint {
@@ -1434,7 +1686,7 @@ export class Machine {
 				const text = self.cstring(msg);
 				self.drainConsole();
 				self.log(`kernel panic: ${text}`);
-				throw new Trap('panic');
+				throw PANIC;
 			},
 			wasm_dump_stacktrace: (buffer: number, max: number) => {
 				const text = new TextEncoder().encode((new Error().stack ?? '').slice(0, max - 1));
@@ -1549,23 +1801,39 @@ export class Machine {
 				const [id, from, to] = [mm >>> 0, start >>> 0, end >>> 0];
 				let mem = self.privateMemories.get(id);
 				const pages = Math.ceil(to / 0x10000);
+				const fork = self.pendingFork;
 				if (!mem) {
-					mem = new WebAssembly.Memory({
-						initial: pages,
-						maximum: self.options.maximumPages ?? 2048,
-						shared: true
-					});
+					mem =
+						(fork && self.takeForkPooled(fork, id)?.memory) ||
+						new WebAssembly.Memory({
+							initial: pages,
+							maximum: self.options.maximumPages ?? 2048,
+							shared: true
+						});
 					self.privateMemories.set(id, mem);
-					if (self.pendingFork) self.forkChildren.set(id, self.pendingFork);
+					if (fork) self.forkChildren.set(id, fork);
 				}
 				const have = mem.buffer.byteLength / 0x10000;
 				if (pages > have) mem.grow(pages - have);
+				const spans = self.memSpans.get(mem) ?? [];
+				spans.push(from, to);
+				self.memSpans.set(mem, spans);
 				// at a fork the parent's bytes, which are in its own memory when it is itself a fork child
-				const source = self.pendingFork ? self.userMemory(owner()) : self.memory;
-				new Uint8Array(mem.buffer).set(
-					new Uint8Array(source.buffer, from, to - from),
-					from
-				);
+				const source = fork ? self.userMemory(owner()) : self.memory;
+				// the parent's spill mapping holds frames only below the end of what it spilled
+				if (fork)
+					fork.parentMm ??= Number(self.exp(owner()).wasm_current_mm?.() ?? 0) >>> 0;
+				const last =
+					fork &&
+					from === self.forkSpills.get(fork.parentMm!) &&
+					fork.top > from &&
+					fork.top < to
+						? fork.top
+						: to;
+				self.bytesOf(mem).set(self.bytesOf(source).subarray(from, last), from);
+				self.stats.forkMappedBytes += last - from;
+				const stale = self.memStale.get(mem);
+				if (stale) self.memStale.set(mem, cutSpans(stale, from, last));
 			},
 			// the kernel is about to read or write another process's pages (kernel patch 0021)
 			wasm_user_touch: new WebAssembly.Suspending((addr: number, len: number) => {
@@ -1576,6 +1844,12 @@ export class Machine {
 				self.privateMemories.delete(mm >>> 0);
 				self.forkChildren.delete(mm >>> 0);
 				self.forkSpills.delete(mm >>> 0);
+				const pair = self.forkBundles.get(mm >>> 0);
+				if (pair) {
+					self.forkBundles.delete(mm >>> 0);
+					pair.gone = true;
+					self.forkSettle(pair);
+				}
 			},
 			wasm_driver_hvc_get: (buffer: number, count: number) => {
 				self.stats.consoleReads++;
@@ -1801,10 +2075,10 @@ export class Machine {
 
 	private finished(runner: Runner, error?: unknown) {
 		// an abandoned stack was not running: the pump waits on another task
-		if (error instanceof Abandoned) return this.retire(runner);
-		if (error && !(error instanceof Trap && error.kind === 'panic')) {
+		if (error === ABANDONED) return this.retire(runner);
+		if (error && error !== PANIC) {
 			this.crashed = error;
-			this.log(`${runner.name} crashed: ${String((error as Error)?.stack ?? error)}`);
+			this.log(`${runner.name} crashed: ${crashText(error, runner.program?.exports)}`);
 		}
 		const signal = this.suspended;
 		this.suspended = null;
@@ -1943,9 +2217,7 @@ export class Machine {
 				runner,
 				this.userEnv(runner, stack, memoryBase, tableBase)
 			).exports as Record<string, any>;
-			const own = Object.keys(exports)
-				.filter((k) => /^gmux_g\d+$/.test(k))
-				.map((k) => exports[k] as WebAssembly.Global);
+			const own = globalsOf(user.module, exports);
 			s = {
 				exports,
 				memoryBase,
@@ -2041,9 +2313,7 @@ export class Machine {
 					before.every((b, i) => b === after[i])
 				);
 			}
-			const own = Object.keys(exports)
-				.filter((k) => /^gmux_g\d+$/.test(k))
-				.map((k) => exports[k] as WebAssembly.Global);
+			const own = globalsOf(user.module, exports);
 			p = {
 				module: user.module,
 				memory: this.memory,
@@ -2130,9 +2400,7 @@ export class Machine {
 					exports,
 					memoryBase,
 					stackPointer: stack,
-					globals: Object.keys(exports)
-						.filter((k) => /^gmux_g\d+$/.test(k))
-						.map((k) => exports[k] as WebAssembly.Global),
+					globals: globalsOf(module, exports),
 					initial: t.initial,
 					tlsOffset: t.tlsOffset,
 					tableStart: t.tableStart,
@@ -2156,6 +2424,11 @@ export class Machine {
 	 * middle of an unwind or rewind, and an evacuable build's unwinding flag
 	 */
 	private retire(runner: Runner) {
+		const pair = runner.forkProgram;
+		if (pair) {
+			runner.forkProgram = null;
+			this.forkEnded(runner, pair);
+		}
 		const p = runner.recycled;
 		if (!p) return;
 		runner.recycled = null;
@@ -2203,7 +2476,7 @@ export class Machine {
 				set: fixed(Number(kernel.wasm_current_set?.() ?? 0))
 			};
 			env.__gmux_denied = (address: number) => {
-				throw new WebAssembly.RuntimeError(`memory access denied at ${address >>> 0}`);
+				throw trapWith(`memory access denied at ${address >>> 0}`);
 			};
 		}
 		// the start function writes the data segments over what the kernel left in the mapping
@@ -2242,7 +2515,7 @@ export class Machine {
 			__table_base: tableBase,
 			__table_base32: tableBase,
 			__wasm_abort: () => {
-				throw new WebAssembly.RuntimeError('abort');
+				throw trapWith('abort');
 			},
 			// scripts/wasm/stack-pass.ts: a frame allocation left its stack segment
 			__gmux_stack_move: new WebAssembly.Suspending((sp: number) =>
@@ -2259,6 +2532,7 @@ export class Machine {
 					return value;
 				}
 				this.stats.fuelYields++;
+				if (this.virtual) this.chargeSlice();
 				me.value = this.options.fuelBudget ?? 200000;
 				this.ready.push(me);
 				return this.park(me, 'user')
@@ -2360,6 +2634,12 @@ export class Machine {
 		}).exports;
 	}
 
+	private setRoute(value: number) {
+		if (value === this.routeNow) return;
+		this.routeNow = value;
+		this.route!.value = value;
+	}
+
 	private idleRoute(): number {
 		return this.options.countSyscalls
 			? ROUTE_HOOK
@@ -2397,6 +2677,8 @@ export class Machine {
 		nr: number,
 		args: number[]
 	): Promise<number> {
+		// a barrier's task rewinding into its finished call: the checkpoint it waited for is this one
+		if (me.rewinding && me.barrier) return this.barrierRelease(me);
 		const kernel = this.exp(me);
 		me.syncing = true;
 		try {
@@ -2409,17 +2691,20 @@ export class Machine {
 					} finally {
 						this.pendingFiles = null;
 						this.applying = null;
-						this.route!.value = this.idleRoute();
+						this.setRoute(this.idleRoute());
 					}
 					break;
 				}
 				this.ready.push(me);
 				await this.park(me, 'user');
 			}
-			// -1 without fileSync: every call goes straight on
-			const sync = this.options.fileSync ? nr : -1;
+			// -1 without fileSync or a barrier: every call goes straight on
+			const sync = this.options.fileSync || this.options.barrier ? nr : -1;
+			const barrier = !!this.options.barrier;
 			if (WRITE_CALLS.includes(nr) || nr === SYS_PWRITEV2) this.stats.writeHooks++;
-			if (sync === SYS_FSYNC || sync === SYS_FDATASYNC || sync === SYS_SYNC_FILE_RANGE)
+			if (barrier) {
+				// the checkpoint carries the files: nothing to hand over
+			} else if (sync === SYS_FSYNC || sync === SYS_FDATASYNC || sync === SYS_SYNC_FILE_RANGE)
 				await this.syncFile(me, sp, tls, args[0]!);
 			else if (sync === SYS_MSYNC && args[2]! & MS_SYNC)
 				await this.syncMapped(me, sp, tls, args[0]! >>> 0, args[1]! >>> 0);
@@ -2444,11 +2729,21 @@ export class Machine {
 			if (query) this.statxFill(me, query, result, args[4]! >>> 0);
 			if (this.options.countSyscalls) this.reportCall(me, nr, args, result);
 			if (result < 0) return result;
+			if (
+				barrier &&
+				(sync === SYS_FSYNC ||
+					sync === SYS_FDATASYNC ||
+					sync === SYS_SYNC_FILE_RANGE ||
+					sync === SYS_SYNC ||
+					sync === SYS_SYNCFS ||
+					(sync === SYS_MSYNC && args[2]! & MS_SYNC))
+			)
+				return this.barrierWait(me, result);
 			if (sync === SYS_OPENAT && args[2]! & O_DSYNC) {
 				// ponytail: once set, every write on the machine passes the hook; a per-fd table in
 				// the kernel would narrow it to the synchronous files
 				this.syncWrites = true;
-				this.route!.value = ROUTE_WRITES;
+				this.setRoute(ROUTE_WRITES);
 			} else if (WRITE_CALLS.includes(sync) || sync === SYS_PWRITEV2) {
 				// a synchronous write returns once its file is durable, as fsync after it would
 				const fd =
@@ -2458,12 +2753,116 @@ export class Machine {
 				const flags = flagged
 					? O_DSYNC
 					: await this.sys(me, sp, tls, SYS_FCNTL, fd, F_GETFL);
-				if (flags >= 0 && flags & O_DSYNC) await this.syncFile(me, sp, tls, fd);
+				if (flags >= 0 && flags & O_DSYNC) {
+					if (barrier) return this.barrierWait(me, result);
+					await this.syncFile(me, sp, tls, fd);
+				}
 			}
 			return result;
 		} finally {
 			me.syncing = false;
 		}
+	}
+
+	/** tasks parked at a barrier in this machine, and (for `pass`) the ready tasks yet to take a turn */
+	private barrierWaits = 0;
+	private barrierPass: Set<Runner> | null = null;
+	/** tasks a rebuild put back in their finished call that have not run yet: no checkpoint until they do */
+	private barrierReleases = 0;
+
+	/** whether a barrier's checkpoint can be taken now: a task waits and none is inside the hook */
+	barrierReady(pass = false): boolean {
+		if (!this.barrierWaits || this.barrierReleases || this.pendingFiles || this.applying)
+			return false;
+		for (const r of this.runners.values())
+			if (r.syncing || r.interrupting || this.unsafeHandler(r)) return false;
+		if (!pass || !this.barrierPass) return true;
+		for (const r of this.barrierPass) if (!this.ready.includes(r)) this.barrierPass.delete(r);
+		return this.barrierPass.size === 0;
+	}
+
+	/** tasks waiting at a barrier for the host's checkpoint */
+	get barrierWaiting(): number {
+		return this.barrierWaits;
+	}
+
+	/**
+	 * parks the task at a barrier, with `result` for the call it finished. It leaves the hook so a
+	 * checkpoint can unwind it (the router returns the hook's answer straight on, and its frame is not
+	 * between the program's); a restore rewinds it back to the call, where `barrierRelease` answers
+	 */
+	private async barrierWait(me: Runner, result: number): Promise<number> {
+		me.barrier = { result, at: this.now() };
+		if (!this.barrierWaits++) this.barrierPass = new Set(this.ready);
+		me.syncing = false;
+		// asleep in the kernel until a checkpoint unwinds it: parked in user mode it would pin its
+		// cpu, and a task queued behind it (a signal handler's) could never run
+		while (!this.barrierNoSleep) {
+			const slept = await this.barrierSleep(me);
+			if (me.unwinding) return result;
+			if (!slept) break;
+		}
+		await this.park(me, 'user');
+		// the checkpoint is unwinding it: the program's frames carry the call, which returns nothing here
+		return result;
+	}
+
+	/** set when the kernel refuses the sleep: waiters then park in user mode */
+	private barrierNoSleep = false;
+
+	/** one kernel sleep of BARRIER_SLEEP_NS; false when the kernel will not sleep it */
+	private async barrierSleep(me: Runner): Promise<boolean> {
+		const [sp, tls] = this.userRegs(me);
+		// below the stack pointer nothing is live: the hook is a leaf
+		const at = (sp - 64) & ~15;
+		const call = this.exp(me).wasm_syscall_4;
+		if (call && at > 0) {
+			const view = new DataView(this.userMemory(me).buffer);
+			view.setBigInt64(at, 0n, true);
+			view.setBigInt64(at + 8, BARRIER_SLEEP_NS, true);
+			const from = this.now();
+			const result =
+				Number(
+					await WebAssembly.promising(call)(
+						sp,
+						tls,
+						SYS_CLOCK_NANOSLEEP_TIME64,
+						1,
+						0,
+						at,
+						0
+					)
+				) | 0;
+			// a kernel that answers without sleeping would spin the task on the host thread
+			if (me.unwinding || (result === 0 && this.now() > from) || result === -4) return true;
+		}
+		this.barrierNoSleep = true;
+		return false;
+	}
+
+	/** the rewound task's call finishes as the checkpoint that carried it is restored or resumed */
+	private async barrierRelease(me: Runner): Promise<number> {
+		const { result, at } = me.barrier!;
+		if (me.where === 'kernel') {
+			// caught asleep: its kernel frames rewind into the rest of the sleep
+			const [sp, tls] = this.userRegs(me);
+			await WebAssembly.promising(this.exp(me).wasm_syscall_4)(
+				sp,
+				tls,
+				SYS_CLOCK_NANOSLEEP_TIME64,
+				1,
+				0,
+				0,
+				0
+			);
+		} else await this.rewound(me);
+		// checkpointed again before it ran: it still waits, for that checkpoint
+		if (me.unwinding) return result;
+		me.barrier = undefined;
+		this.barrierReleases--;
+		const ms = Number(this.now() - at) / 1e6;
+		this.options.barrierReleased?.(ms > 0 ? ms : 0);
+		return result;
 	}
 
 	/**
@@ -2784,7 +3183,8 @@ export class Machine {
 	private async flushPath(
 		s: NonNullable<Awaited<ReturnType<Machine['hookScratch']>>>,
 		open: string,
-		path: string
+		path: string,
+		pending?: Promise<void>[]
 	) {
 		const st = await s.stat(open);
 		if (!st || (st.mode & 0o170000) !== 0o100000) return void this.stats.fileSyncsSkipped++;
@@ -2793,7 +3193,15 @@ export class Machine {
 		this.stats.fileSyncs++;
 		this.stats.fileSyncBytes += bytes.byteLength;
 		this.syncedPaths.add(path);
-		await this.options.fileSync!({ path, mode: st.mode & 0o7777, bytes });
+		await this.submit({ path, mode: st.mode & 0o7777, bytes }, pending);
+	}
+
+	/** hands a file to `fileSync`; with `pending` it is not awaited, so a walk's files share a commit */
+	private async submit(file: SyncedFile, pending?: Promise<void>[]) {
+		const done = this.options.fileSync!(file);
+		if (!pending) return done;
+		done.catch(() => {});
+		pending.push(done);
 	}
 
 	/** msync(MS_SYNC): every file mapped over [addr, addr + length), by /proc/self/maps */
@@ -2808,7 +3216,9 @@ export class Machine {
 			if (parseInt(m[1]!, 16) < addr + Math.max(length, 1) && parseInt(m[2]!, 16) > addr)
 				paths.add(m[3]!);
 		}
-		for (const path of paths) await this.flushPath(s, path, path);
+		const pending: Promise<void>[] = [];
+		for (const path of paths) await this.flushPath(s, path, path, pending);
+		await Promise.all(pending);
 	}
 
 	/**
@@ -2827,6 +3237,7 @@ export class Machine {
 		// file times come from the kernel's coarse clock, a tick behind; two seconds covers it
 		const since = this.syncMark - 2_000_000_000n;
 		const seen = new Set<string>();
+		const pending: Promise<void>[] = [];
 		const dirs = ['/'];
 		while (dirs.length) {
 			const dir = dirs.pop()!;
@@ -2838,7 +3249,7 @@ export class Machine {
 				if (type === DT_DIR) dirs.push(path);
 				else {
 					seen.add(path);
-					if (st.ctime >= since) await this.flushPath(s, path, path);
+					if (st.ctime >= since) await this.flushPath(s, path, path, pending);
 				}
 			}
 		}
@@ -2846,13 +3257,9 @@ export class Machine {
 			if (seen.has(path)) continue;
 			this.syncedPaths.delete(path);
 			this.stats.fileRemovals++;
-			await this.options.fileSync!({
-				path,
-				mode: 0,
-				bytes: new Uint8Array(0),
-				removed: true
-			});
+			await this.submit({ path, mode: 0, bytes: new Uint8Array(0), removed: true }, pending);
 		}
+		await Promise.all(pending);
 	}
 
 	/** writes a restore's files back through the kernel, making any directory they need */
@@ -2925,7 +3332,15 @@ export class Machine {
 				runner.program.early = false;
 				ux = runner.program.exports;
 			} else {
-				ux = this.enterProgram(runner, clone).exports;
+				try {
+					ux = this.enterProgram(runner, clone).exports;
+				} catch (error) {
+					// a static constructor that throws or traps ends the process as it does on Linux
+					if (error instanceof WebAssembly.Exception)
+						return this.fault(runner, new WebAssembly.RuntimeError('abort'));
+					if (isFault(error)) return this.fault(runner, error as Error);
+					throw error;
+				}
 			}
 			const entry = runner.program!.entry;
 			const name = entry === 'clone' ? '__libc_clone_callback' : '_start';
@@ -2969,7 +3384,7 @@ export class Machine {
 					restoring = true;
 					continue;
 				}
-				if (error instanceof Trap && error.kind === 'reload_program') continue;
+				if (error === RELOAD_PROGRAM) continue;
 				if (isFault(error)) return this.fault(runner, error as Error);
 				throw error;
 			}
@@ -3076,7 +3491,7 @@ export class Machine {
 				}
 		}
 		const frame = current - sp;
-		if (at < 0 || frame <= 0) throw new WebAssembly.RuntimeError('stack overflow');
+		if (at < 0 || frame <= 0) throw trapWith('stack overflow');
 		const set = (i: number) => {
 			program.segment = i;
 			program.exports.__gmux_set_stack_limits(
@@ -3100,14 +3515,14 @@ export class Machine {
 			for (const old of segments.splice(at + 1))
 				await syscall(SYS_MUNMAP, old.low, old.high - old.low);
 			const low = (await syscall(SYS_MMAP, 0, size, 3, 0x22, -1, 0)) >>> 0;
-			if (low > 0xfffff000) throw new WebAssembly.RuntimeError('stack overflow');
+			if (low > 0xfffff000) throw trapWith('stack overflow');
 			// RLIMIT_STACK read into the new segment, the one place with room to spare
 			await syscall(SYS_PRLIMIT64, 0, RLIMIT_STACK, 0, low);
 			const limit = Number(new DataView(this.userMemory(me).buffer).getBigUint64(low, true));
 			const total = segments.slice(0, at + 1).reduce((n, s) => n + s.high - s.low, 0) + size;
 			if (total > limit) {
 				await syscall(SYS_MUNMAP, low, size);
-				throw new WebAssembly.RuntimeError('stack overflow');
+				throw trapWith('stack overflow');
 			}
 			next = { low, high: low + size };
 			segments.push(next);
@@ -3124,7 +3539,7 @@ export class Machine {
 		// a new process image: nothing loaded at this data start belongs to it, nor a scratch
 		// mapping cached for an earlier mm at its mm's address
 		if (!clone) {
-			this.dls.delete(runner.user!.dataStart);
+			this.freshDl(runner.user!.dataStart, this.userMemory(runner));
 			this.forkSpills.delete(Number(kernel.wasm_current_mm?.() ?? 0) >>> 0);
 		}
 		this.retire(runner);
@@ -3174,7 +3589,8 @@ export class Machine {
 				ux.__wasm_apply_data_relocs?.();
 				// the start function copies the main thread's TLS image but leaves its pointers to the loader
 				ux.__wasm_apply_tls_relocs?.();
-				ux.__wasm_call_ctors?.();
+				// a constructor that allocates needs libc's init, which _start runs
+				if (!moduleFacts(runner.user!.module).lateCtors) ux.__wasm_call_ctors?.();
 			}
 		} finally {
 			this.hostCalling = false;
@@ -3260,7 +3676,7 @@ export class Machine {
 				(error as { is(tag: unknown): boolean }).is(program.exports.gmux_ckpt)
 			)
 				return this.unwindSignal(me, flow);
-			if (!(error instanceof Trap && error.kind === 'signal_return')) throw error;
+			if (error !== SIGNAL_RETURN) throw error;
 			restore();
 		} finally {
 			me.handlers--;
@@ -3411,19 +3827,20 @@ export class Machine {
 		const program = me.program!;
 		const ux = program.exports;
 		ux.gmux_unwinding.value = 0;
+		const kernel = this.exp(me);
+		const parentMm = Number(kernel.wasm_current_mm?.() ?? 0) >>> 0;
 		const fork: Fork = {
 			parent: me,
 			top: ux.gmux_fp.value,
 			sp: me.forkSp!,
 			entry: program.entry,
-			globals: Object.keys(ux)
-				.filter((k) => /^gmux_g\d+$/.test(k))
-				.map((k) => [k, Number((ux[k] as WebAssembly.Global).value)]),
+			globals: this.globalList(me.user!.module, ux).map((g) => Number(g.value)),
 			segments: program.segments?.map((s) => ({ ...s })),
-			segment: program.segment
+			segment: program.segment,
+			parentMm,
+			spill: this.forkSpills.get(parentMm)
 		};
 		program.stackPointer.value = fork.sp;
-		const kernel = this.exp(me);
 		const tls = ux.__get_tls_base?.() ?? kernel.gmux_utls.value;
 		this.pendingFork = fork;
 		let pid: number;
@@ -3454,6 +3871,7 @@ export class Machine {
 		const fork = this.forkChildren.get(mm);
 		if (!fork) return false;
 		this.forkChildren.delete(mm);
+		if (fork.spill !== undefined) this.forkSpills.set(mm, fork.spill);
 		runner.forkOf = fork;
 		runner.parent = fork.parent.id;
 		return true;
@@ -3463,9 +3881,15 @@ export class Machine {
 	private async forkChildStarts(child: Runner) {
 		const fork = child.forkOf!;
 		child.forkOf = null;
-		const made = this.program(child, fork.sp);
+		if (fork.pooled) this.forkScrub(fork.pooled.memory);
+		const pair = fork.pooled && this.forkFits(fork.pooled) ? fork.pooled : undefined;
+		const before = pair ? null : this.forkProbe(child);
+		const made = pair ? this.forkReuse(child, fork, pair) : this.program(child, fork.sp);
+		if (!pair) this.forkKeep(child, made, before);
+		this.forkFollow();
 		const ux = made.ux;
-		for (const [name, value] of fork.globals) (ux[name] as WebAssembly.Global).value = value;
+		const globals = this.globalList(child.user!.module, ux);
+		for (let i = 0; i < globals.length; i++) globals[i]!.value = fork.globals[i]!;
 		ux.gmux_fp.value = fork.top;
 		ux.gmux_unwinding.value = 0;
 		child.program = {
@@ -3478,6 +3902,218 @@ export class Machine {
 		};
 		child.forkResult = 0;
 		await this.userChain(child, false, true);
+	}
+
+	/** the exported mutable globals of a program, in the same order for every instance of a module, so a fork carries their values by index */
+	private globalList(module: WebAssembly.Module, exports: Record<string, any>) {
+		let list = this.globalListCache.get(exports);
+		if (!list) {
+			list = globalsOf(module, exports);
+			this.globalListCache.set(exports, list);
+		}
+		return list;
+	}
+
+	/**
+	 * the pool keeps as many idle pairs as the most fork children that were alive at once over the
+	 * last 32 forks, at most `forkPairs`, so a shell running one command at a time holds one pair;
+	 * it grows at once and shrinks a window later
+	 */
+	private forkFollow() {
+		const live = this.forkBundles.size;
+		if (live > this.forkPeak) this.forkPeak = live;
+		if (live > this.forkWant) this.forkWant = live;
+		if (++this.forkSeen % 32) return;
+		this.forkWant = Math.max(1, this.forkPeak);
+		this.forkPeak = live;
+	}
+
+	/** a view of a whole memory, kept until the memory grows */
+	private bytesOf(memory: WebAssembly.Memory): Uint8Array {
+		const buffer = memory.buffer;
+		let view = this.viewCache.get(memory);
+		if (!view || view.buffer !== buffer)
+			this.viewCache.set(memory, (view = new Uint8Array(buffer)));
+		return view;
+	}
+
+	/** an idle pair for a fork of the parent's program, its memory taken for the child's mm */
+	private takeForkPooled(fork: Fork, mm: number): ForkPooled | undefined {
+		const user = fork.parent.user;
+		const idle = user && this.shared ? this.forkPool.get(user.module) : undefined;
+		const at =
+			user && idle
+				? idle.findIndex(
+						(p) =>
+							p.dataStart === user.dataStart &&
+							p.tableStart === user.tableStart &&
+							this.forkFits(p)
+					)
+				: -1;
+		if (at < 0) return undefined;
+		const pair = idle!.splice(at, 1)[0]!;
+		Object.assign(pair, { mm, started: false, ended: false, gone: false });
+		this.forkBundles.set(mm, pair);
+		fork.pooled = pair;
+		return pair;
+	}
+
+	/** whether a pair still matches the process's side modules: none loaded, and the loader it was made with */
+	private forkFits(pair: ForkPooled): boolean {
+		const { loader } = pair;
+		return (
+			!loader.libs.length && !loader.slots.length && this.dls.get(pair.dataStart) === loader
+		);
+	}
+
+	/** the child runs on an idle pair: its stack pointer is the only thing its instance is not already left holding */
+	private forkReuse(child: Runner, fork: Fork, pair: ForkPooled) {
+		pair.started = true;
+		child.forkProgram = pair;
+		pair.stackPointer.value = fork.sp;
+		this.stats.forkRecycledStarts++;
+		return { ux: pair.exports, global: pair.stackPointer, dl: pair.dl };
+	}
+
+	/** the data a fork child's start function must leave as the parent's copy holds it, read before the instance exists */
+	private forkProbe(child: Runner): Uint8Array | null {
+		const user = child.user!;
+		const size = moduleFacts(user.module).data;
+		if (this.forkChecked.has(user.module) || !size) return null;
+		return new Uint8Array(this.userMemory(child).buffer, user.dataStart, size).slice();
+	}
+
+	/** a new fork child's instance and memory become a pair that goes back to the pool, when its build can be reset by its globals alone */
+	private forkKeep(
+		child: Runner,
+		made: { ux: Record<string, any>; global: WebAssembly.Global; dl?: DlView },
+		before: Uint8Array | null
+	) {
+		const user = child.user!;
+		const memory = this.userMemory(child);
+		if (before) {
+			const after = new Uint8Array(memory.buffer, user.dataStart, before.length);
+			this.forkChecked.set(
+				user.module,
+				before.every((b, i) => b === after[i])
+			);
+		} else if (!this.forkChecked.has(user.module)) this.forkChecked.set(user.module, false);
+		const facts = moduleFacts(user.module);
+		const loader = this.dls.get(user.dataStart);
+		if (
+			!this.shared ||
+			memory === this.memory ||
+			!loader ||
+			!made.dl ||
+			facts.guard ||
+			facts.tlb ||
+			!evacuable(made.ux) ||
+			!this.forkChecked.get(user.module) ||
+			(this.options.recycleInstances ?? RECYCLE_DEFAULT) <= 0
+		)
+			return;
+		const mm = Number(this.exp(child).wasm_current_mm?.() ?? 0) >>> 0;
+		const { fp, unwinding, asyncState } = unwindState(made.ux);
+		const pair: ForkPooled = {
+			module: user.module,
+			memory,
+			exports: made.ux,
+			stackPointer: made.global,
+			loader,
+			dl: made.dl,
+			dataStart: user.dataStart,
+			tableStart: user.tableStart,
+			fp,
+			unwinding,
+			asyncState,
+			mm,
+			started: true,
+			ended: false,
+			gone: false
+		};
+		child.forkProgram = pair;
+		this.forkBundles.set(mm, pair);
+	}
+
+	/** a fork child's program ended: its pair is kept once nothing of the process is left on it */
+	private forkEnded(runner: Runner, pair: ForkPooled) {
+		const clean =
+			!runner.resume &&
+			!runner.checkpointed &&
+			!runner.unwinding &&
+			!runner.rewinding &&
+			!(pair.asyncState && pair.asyncState() !== 0) &&
+			!(pair.unwinding && Number(pair.unwinding.value) !== 0) &&
+			this.forkFits(pair);
+		if (!clean) {
+			if (this.forkBundles.get(pair.mm) === pair) this.forkBundles.delete(pair.mm);
+			return;
+		}
+		pair.ended = true;
+		this.forkSettle(pair);
+	}
+
+	/**
+	 * a pair goes back once its mm is forgotten and its program is over (or never started): the spans a
+	 * mapping was copied into are noted as stale, and the next fork zeroes what its own copies do not
+	 * overwrite before its child runs, so no process finds another's bytes
+	 */
+	private forkSettle(pair: ForkPooled) {
+		if (!pair.gone || (pair.started && !pair.ended)) return;
+		// a pair made for a loader the process no longer has is never taken again
+		const idle = (this.forkPool.get(pair.module) ?? []).filter((p) => this.forkFits(p));
+		this.forkPool.set(pair.module, idle);
+		const spans = this.memSpans.get(pair.memory) ?? [];
+		this.memSpans.delete(pair.memory);
+		this.memStale.set(
+			pair.memory,
+			joinSpans([...(this.memStale.get(pair.memory) ?? []), ...spans])
+		);
+		pair.age = ++this.forkAge;
+		idle.push(pair);
+		this.stats.forkRecycleReturns++;
+		this.forkTrim();
+	}
+
+	/**
+	 * drops the oldest idle pairs past the limit for a program, then past the byte cap for all; a
+	 * process of another data start (the parent exec'd again) never takes the pair it left
+	 */
+	private forkTrim() {
+		const cap = this.options.recyclePoolBytes ?? forkPoolDefaults(hostAgent()).bytes;
+		const pools = [...this.forkPool.values()];
+		const limit = Math.min(this.forkPairs, this.forkWant);
+		for (const idle of pools) while (idle.length > limit) this.forkDrop(idle);
+		let bytes = 0;
+		for (const idle of pools) for (const p of idle) bytes += p.memory.buffer.byteLength;
+		while (bytes > cap) {
+			const oldest = pools
+				.filter((idle) => idle.length)
+				.sort((a, b) => a[0]!.age! - b[0]!.age!)[0];
+			if (!oldest) break;
+			bytes -= oldest[0]!.memory.buffer.byteLength;
+			this.forkDrop(oldest);
+		}
+	}
+
+	private forkDrop(idle: ForkPooled[]) {
+		idle.shift();
+		this.stats.forkRecycleEvictions++;
+	}
+
+	/** zeroes what is left of the last child's bytes in a pooled memory, before its next child runs */
+	private forkScrub(memory: WebAssembly.Memory) {
+		const stale = this.memStale.get(memory);
+		if (!stale) return;
+		this.memStale.delete(memory);
+		const { copier, size } = this.domain(memory);
+		for (let i = 0; i < stale.length; i += 2) {
+			const to = Math.min(stale[i + 1]!, size);
+			if (to > stale[i]!) {
+				copier!.zero(stale[i]!, to - stale[i]!);
+				this.stats.forkScrubbedBytes += to - stale[i]!;
+			}
+		}
 	}
 
 	/** the parent's side of vfork: its clone runs on a stack of its own and waits there for the child */
@@ -3539,8 +4175,7 @@ export class Machine {
 					resolve(Number(result));
 				},
 				(error: unknown) => {
-					if (!(error instanceof Trap && error.kind === 'reload_program'))
-						return this.finished(child, error);
+					if (error !== RELOAD_PROGRAM) return this.finished(child, error);
 					child.vforkOf = null;
 					child.program = null;
 					void this.userChain(child, false).catch((e) => this.finished(child, e));
@@ -3699,6 +4334,24 @@ export class Machine {
 	private pendingFork: Fork | null = null;
 	/** each process's spill mapping for fork frames, by mm */
 	private forkSpills = new Map<number, number>();
+	/** idle fork-child instances with their memories, by module; a pair's mm is in `forkBundles` while it serves one */
+	private forkPool = new Map<WebAssembly.Module, ForkPooled[]>();
+	private forkBundles = new Map<number, ForkPooled>();
+	/** where mappings were copied into a private memory, as from and to pairs, to zero when its pair is kept */
+	private memSpans = new WeakMap<WebAssembly.Memory, number[]>();
+	/** the spans of an idle pair's memory that still hold its last child's bytes, as from and to pairs */
+	private memStale = new WeakMap<WebAssembly.Memory, number[]>();
+	/** most idle pairs kept for each program (an @internal seam for the pool sweep) and the order pairs were kept in */
+	private forkPairs = forkPoolDefaults(hostAgent()).pairs;
+	private forkAge = 0;
+	/** idle pairs wanted for each program now: the most fork children alive at once in the last window of forks */
+	private forkWant = 2;
+	private forkPeak = 0;
+	private forkSeen = 0;
+	/** whether a fork child's start function left the parent's data alone, by module */
+	private forkChecked = new Map<WebAssembly.Module, boolean>();
+	private globalListCache = new WeakMap<object, WebAssembly.Global[]>();
+	private viewCache = new WeakMap<WebAssembly.Memory, Uint8Array>();
 
 	private lastDomain: Domain | null = null;
 	private readonly domains = new WeakMap<WebAssembly.Memory, Domain>();
@@ -3867,6 +4520,13 @@ export class Machine {
 		return this.privateMemories.get(mm) ?? this.memory;
 	}
 
+	/** the loader of the image before at a data start goes, unless nothing was loaded in it: idle fork pairs made with it then still fit the next image */
+	private freshDl(dataStart: number, memory: WebAssembly.Memory) {
+		const dl = this.dls.get(dataStart);
+		if (dl?.pristine(memory)) dl.exe = null;
+		else this.dls.delete(dataStart);
+	}
+
 	private dlProcess(dataStart: number, memory = this.memory): DlProcess {
 		let dl = this.dls.get(dataStart);
 		if (!dl) {
@@ -3905,6 +4565,14 @@ export class Machine {
 		const done = this.unwound;
 		this.unwound = null;
 		done?.();
+	}
+
+	/** a task in a signal handler a checkpoint cannot carry: nested, at interrupt time, or on an asyncified program */
+	private unsafeHandler(r: Runner): boolean {
+		return (
+			r.handlers > 1 ||
+			(r.handlers > 0 && (r.interrupting || !r.program || !evacuable(r.program.exports)))
+		);
 	}
 
 	/**
@@ -3981,6 +4649,7 @@ export class Machine {
 		// idle instances hold no machine state: the snapshot leaves them out and a restore refills
 		this.pool.clear();
 		this.clonePool.clear();
+		this.forkPool.clear();
 		// its stacks are already bytes, or are being made so: a second snapshot would hold none of them
 		if (this.spent || this.checkpointing)
 			throw new Error('checkpoint: this machine has checkpointed already');
@@ -3990,13 +4659,7 @@ export class Machine {
 				'checkpoint during a file sync or before a restore wrote its files back'
 			);
 		// ponytail: one handler per task, from a syscall's return; nested handlers would stack HandlerStacks
-		if (
-			all.some(
-				(r) =>
-					r.handlers > 1 ||
-					(r.handlers && (r.interrupting || !r.program || !evacuable(r.program.exports)))
-			)
-		)
+		if (all.some((r) => this.unsafeHandler(r)))
 			throw new Error(
 				'checkpoint during a nested, interrupt-time or asyncified signal handler'
 			);
@@ -4084,7 +4747,8 @@ export class Machine {
 			tag: r.user && owners ? owners[r.user.dataStart >>> 12] : undefined,
 			unzeroed: r.unzeroed || undefined,
 			signal: r.signal ?? null,
-			released: this.runners.get(r.id) !== r || undefined
+			released: this.runners.get(r.id) !== r || undefined,
+			barrier: r.barrier && { result: r.barrier.result, at: String(r.barrier.at) }
 		}));
 		this.spent = true;
 		// the page allocator's free pages hold dead bytes (kernel patch 0020); zeroed, they save as nothing
@@ -4279,6 +4943,8 @@ export class Machine {
 			runner.tag = saved.tag;
 			runner.unzeroed = saved.unzeroed;
 			runner.signal = saved.signal ?? null;
+			if (saved.barrier)
+				runner.barrier = { result: saved.barrier.result, at: BigInt(saved.barrier.at) };
 			if (!saved.released) machine.runners.set(saved.id, runner);
 		}
 		machine.reindexIdle();
@@ -4302,7 +4968,19 @@ export class Machine {
 				kernel.asyncify_start_rewind(snapshot.scratch);
 			}
 			if (saved.program) {
+				// the start function rewrites the data image, over a region an exited task no longer owns
+				const dataAt = runner.user!.dataStart;
+				const facts = moduleFacts(runner.user!.module);
+				const dataEnd = Math.min(
+					dataAt + Math.max(facts.data ?? 0, facts.share ?? 0),
+					machine.memory.buffer.byteLength
+				);
+				const live =
+					dataEnd > dataAt
+						? new Uint8Array(machine.memory.buffer).slice(dataAt, dataEnd)
+						: null;
 				const made = machine.program(runner, saved.program.stackPointer);
+				if (live) new Uint8Array(machine.memory.buffer).set(live, dataAt);
 				for (const [name, value] of saved.program.globals)
 					(made.ux[name] as WebAssembly.Global).value = value;
 				runner.program = {
@@ -4326,6 +5004,8 @@ export class Machine {
 				} else made.ux.asyncify_start_rewind(snapshot.scratch + STACK_BYTES);
 			}
 			runner.rewinding = true;
+			// a barrier's finished call must reach the hook, whatever call it was
+			if (runner.barrier && machine.route) machine.setRoute(ROUTE_HOOK);
 			const reached = new Promise<Runner>((r) => (machine.suspended = r));
 			if (saved.program)
 				void machine
@@ -4338,12 +5018,17 @@ export class Machine {
 			else void machine.startTask(runner, entry.prev, entry.next, true);
 			await reached;
 			machine.current = null;
+			if (runner.barrier && machine.route) machine.setRoute(machine.idleRoute());
 		}
 		machine.ready.push(
 			...(snapshot.readyAt
 				? snapshot.readyAt.map((i) => made[i]!)
-				: snapshot.ready.map((id) => machine.runners.get(id)!).filter(Boolean))
+				: snapshot.ready.map((id) => machine.runners.get(id)!).filter(Boolean)),
+			// the barrier's tasks answer as the restored machine first runs; one parked in the kernel
+			// (asleep) waits for its wake as any kernel-parked task does
+			...made.filter((r) => r.barrier && r.where !== 'kernel')
 		);
+		machine.barrierReleases = made.filter((r) => r.barrier).length;
 		// kernel patch 0023: a checkpoint can be restored more than once (a shipped image, a copied
 		// store), and the clock ran on over the pause; the kernel rekeys its crng and resets its stall
 		// detectors, as a resumed virtual machine does
@@ -4600,6 +5285,7 @@ export class Machine {
 		try {
 			return await this.pump(stop, sleep, budget);
 		} finally {
+			this.pumpEnd = this.hostNs();
 			this.drainConsole();
 			this.running = false;
 		}
@@ -4657,15 +5343,20 @@ export class Machine {
 			this.cpuZero.resume = () => void this.boot();
 			this.ready.push(this.cpuZero);
 		}
-		this.syncClock();
+		this.resumeClock();
+		this.iterHost = null;
 		let steps = 0;
 		while (!until() && !this.halted && !this.crashed && steps++ < budget) {
 			// idle cpus with a raised interrupt or a due timer go first, or a spinner starves them
 			this.stats.pumpSteps++;
 			if (steps % (this.options.yieldEvery ?? 2000) === 0) {
 				this.stats.hostSleeps++;
+				this.iterHost = null;
 				await sleep(0);
 			}
+			const topHost = this.virtual ? this.fineNs() : 0n;
+			if (this.virtual) this.sampleIteration(topHost);
+			const topClock = this.clock;
 			this.clock = this.now() + (this.options.stepNs ?? 50_000n);
 			let next = this.pickIdle();
 			if (next) next.idle = null;
@@ -4676,8 +5367,17 @@ export class Machine {
 				if (deadline === null) return 'deadlock: nothing runnable and no timer armed';
 				// rounded up: a timer under a millisecond away is still time the machine skips, and a
 				// wait counted as 0 let a short-sleep loop hold an unattended turn open
-				const ms = Math.ceil(Number(deadline - this.now()) / 1e6);
 				const from = this.hostNs();
+				let wait = deadline - this.now();
+				if (this.virtual && from > this.clock) {
+					// the clock is behind the host: reach the deadline early by up to the lag, and by no
+					// more than `slew` times the time slept, so no timer the guest holds fires out of order
+					const k = this.slewK();
+					const room = (wait * k) / (k + 1024n);
+					const lag = from - this.clock;
+					wait -= lag < room ? lag : room;
+				}
+				const ms = Math.ceil(Number(wait) / 1e6);
 				this.stats.hostSleeps++;
 				await sleep(Math.max(0, ms));
 				const slept = this.hostNs() - from;
@@ -4687,8 +5387,13 @@ export class Machine {
 				if (this.clock < deadline) this.clock = deadline;
 				continue;
 			}
+			this.barrierPass?.delete(next);
 			const resume = next.resume;
 			if (!resume) continue;
+			if (this.virtual) {
+				this.iterHost = topHost;
+				this.iterClock = topClock;
+			}
 			if (this.options.trace)
 				this.log(`resume ${next.name} value=${next.value} ready=${this.ready.length}`);
 			next.resume = null;
@@ -4696,11 +5401,13 @@ export class Machine {
 			this.current = next;
 			// a rewinding stack re-enters the kernel exactly where it parked; nothing may come between
 			if (this.route)
-				this.route.value = next.rewinding
-					? ROUTE_KERNEL
-					: this.pendingFiles || this.applying
-						? ROUTE_HOOK
-						: this.idleRoute();
+				this.setRoute(
+					next.rewinding
+						? ROUTE_KERNEL
+						: this.pendingFiles || this.applying
+							? ROUTE_HOOK
+							: this.idleRoute()
+				);
 			if (next.saved) {
 				this.taskGlobals.forEach((g, i) => (g.value = next.saved![i]));
 				next.saved = null;
@@ -4712,6 +5419,7 @@ export class Machine {
 			}
 			const parked = new Promise<Runner>((r) => (this.suspended = r));
 			this.options.phase?.('parked', true);
+			if (this.virtual) this.sliceStart = this.fineNs();
 			resume(next.value);
 			await parked;
 			this.options.phase?.('parked', false);

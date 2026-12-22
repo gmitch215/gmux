@@ -111,6 +111,21 @@ describe('dylinkInfo', () => {
 	});
 });
 
+describe('pristine', () => {
+	it('holds for a process that loaded and refused nothing, in its own memory only', () => {
+		const memory = new WebAssembly.Memory({ initial: 1 });
+		const process = new DlProcess(memory, new Map(), sha256, 0x1000);
+		expect(process.pristine(memory)).toBe(true);
+		expect(process.pristine(new WebAssembly.Memory({ initial: 1 }))).toBe(false);
+		process.fail('no');
+		expect(process.pristine(memory)).toBe(false);
+		const loaded = new DlProcess(memory, new Map(), sha256, 0x1000);
+		loaded.add('abc', 0, 0, 1);
+		loaded.remove(1);
+		expect(loaded.pristine(memory)).toBe(false);
+	});
+});
+
 describe('dlopen', () => {
 	it('prepares, relocates and resolves a side module', () => {
 		const { memory, calls, program, open, name } = setup();

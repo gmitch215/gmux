@@ -9,10 +9,12 @@ import { describe, expect, it } from 'vitest';
 import { uleb } from '../../scripts/wasm/binary.ts';
 import { stub } from '../../scripts/wasm/exec-stubs.ts';
 import { hostRuntime } from '../../scripts/wasm/router-modules.ts';
+import { DlProcess } from '../../src/worker/machine/dl.ts';
 import { nodeInflater } from '../../src/worker/machine/inflate.ts';
 import { Ingress, READ_BUFFER, type NetStats } from '../../src/worker/machine/ingress.ts';
 import {
 	Machine,
+	forkPoolDefaults,
 	statxHash,
 	stubHash,
 	type MachineOptions,
@@ -125,6 +127,29 @@ function toyShared(asyncify = false): WebAssembly.Module {
 		binaryen.setPassArgument('asyncify-imports', 'env.__wasm_syscall_*');
 		module.runPasses(['asyncify']);
 	}
+	const bytes = module.emitBinary();
+	module.dispose();
+	return new WebAssembly.Module(bytes);
+}
+
+/** a toy user program that throws or catches wasm exceptions, as C++ compiles to: toy-catch.wat has catch_all handlers, toy-ctor.wat throws from its constructors, toy-abort.wat aborts inside a handler */
+function toyThrow(name: 'toy-catch.wat' | 'toy-ctor.wat' | 'toy-abort.wat'): WebAssembly.Module {
+	const module = parse(name);
+	module.setFeatures(
+		binaryen.Features.Atomics |
+			binaryen.Features.MutableGlobals |
+			binaryen.Features.ExceptionHandling
+	);
+	const bytes = module.emitBinary();
+	module.dispose();
+	return new WebAssembly.Module(bytes);
+}
+
+/** toy-late.wat, with or without the export that says its _start runs the constructors */
+function toyLate(marker: boolean): WebAssembly.Module {
+	const module = parse('toy-late.wat');
+	module.setFeatures(binaryen.Features.Atomics | binaryen.Features.MutableGlobals);
+	if (!marker) module.removeExport('__gmux_ctors_late');
 	const bytes = module.emitBinary();
 	module.dispose();
 	return new WebAssembly.Module(bytes);
@@ -323,6 +348,181 @@ describe('Machine', () => {
 		expect(stalled.kernel).toBe(control.kernel);
 	});
 
+	// a machine whose host clock jumped 40 ms inside a run, so its clock lags the host's
+	async function lagged(options: Partial<MachineOptions> = {}) {
+		const r = rig();
+		let stall = 0n;
+		const host = () => r.clock.ns + stall;
+		const machine = new Machine({
+			...r.machineOptions,
+			virtualClock: true,
+			...options,
+			now: host
+		});
+		await r.run(machine, () => r.output().includes('parent ok'));
+		machine.type('x');
+		let calls = 0;
+		await r.run(machine, () => {
+			if (++calls === 2) stall = 40_000_000n;
+			return r.output().includes('echo:x');
+		});
+		const noop = async () => {};
+		return {
+			r,
+			machine,
+			lag: () => host() - machine.clockNs,
+			start: () => machine.run(() => true, noop)
+		};
+	}
+
+	it('does not catch the clock up to the host at a run start, only across the gap since the last run', async () => {
+		const virtual = await lagged();
+		expect(virtual.lag()).toBeGreaterThan(30_000_000n);
+		const before = virtual.machine.clockNs;
+		await virtual.start();
+		expect(virtual.machine.clockNs).toBe(before);
+		const caught = await lagged({ virtualClock: false });
+		const was = caught.machine.clockNs;
+		await caught.start();
+		expect(caught.machine.clockNs - was).toBeGreaterThan(30_000_000n);
+		expect(caught.lag()).toBe(0n);
+	});
+
+	it('slews the lag away across a gap by at most slew times the gap, and never moves the clock back', async () => {
+		for (const [slew, gap, moved] of [
+			[1, 10_000_000n, 20_000_000n],
+			[0, 10_000_000n, 10_000_000n],
+			[3, 5_000_000n, 20_000_000n]
+		] as const) {
+			const m = await lagged({ slew });
+			const before = m.machine.clockNs;
+			m.r.clock.ns += gap;
+			await m.start();
+			expect(m.machine.clockNs - before).toBe(moved);
+		}
+		const m = await lagged();
+		m.r.clock.ns += 1_000_000_000n;
+		await m.start();
+		expect(m.lag()).toBe(0n);
+	});
+
+	it('reaches an idle deadline early by the lag, at most slew times the time slept', async () => {
+		const run = async (slew: number) => {
+			const m = await lagged({ slew });
+			// the toy polls on a 1 ms deadline; stretch it so the wait is longer than the rounding
+			const real = (m.machine as any).nextDeadline.bind(m.machine);
+			(m.machine as any).nextDeadline = () => {
+				const deadline = real();
+				return deadline === null ? null : deadline + 9_000_000n;
+			};
+			const seen: number[] = [];
+			const lag = m.lag();
+			m.machine.type('y');
+			await m.machine.run(
+				() => m.r.output().includes('echo:y'),
+				async (ms) => {
+					seen.push(ms);
+					m.r.clock.ns += BigInt(Math.max(ms, 1)) * 1_000_000n;
+				},
+				20_000
+			);
+			return { seen: seen.filter((ms) => ms > 0), lag, after: m.lag() };
+		};
+		const still = await run(0);
+		const slewed = await run(1);
+		expect(Math.min(...still.seen)).toBe(10);
+		expect(Math.min(...slewed.seen)).toBe(5);
+		expect(slewed.after).toBeLessThan(still.after);
+		expect(slewed.after).toBeGreaterThanOrEqual(0n);
+	});
+
+	it('charges a user loop that ran out of fuel the host time its slice took, up to a stall', async () => {
+		const advance = async (step: bigint, options: Partial<MachineOptions>) => {
+			let t = 0n;
+			const r = rig({
+				sharedKernel: true,
+				registry: new Map([['I', toyUser('toy-spin.wat')]]),
+				...options
+			});
+			const machine = new Machine({ ...r.machineOptions, now: () => (t += step) });
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('i');
+			let from: { clock: bigint; yields: number } | undefined;
+			await r.run(machine, () => {
+				const yields = machine.stats.fuelYields;
+				if (!from && yields >= 4) from = { clock: machine.clockNs, yields };
+				return yields >= 9;
+			});
+			return (
+				(machine.clockNs - from!.clock) / BigInt(machine.stats.fuelYields - from!.yields)
+			);
+		};
+		const virtual = await advance(1_000_000n, { virtualClock: true });
+		const option1 = await advance(1_000_000n, { virtualClock: false });
+		expect(virtual).toBeGreaterThan(900_000n);
+		expect(option1).toBeLessThan(200_000n);
+	});
+
+	// a spinning user loop on a host where each read of the clock takes `cost`, and `stall` more on read number `jumpAt`;
+	// the clock and the host across yields 24 to 48, and the highest share of host time the clock added
+	async function spinClock(
+		cost: bigint,
+		options: Partial<MachineOptions> = {},
+		jumpAt = 0,
+		stall = 500_000_000n
+	) {
+		let t = 0n;
+		let reads = 0;
+		const r = rig({
+			sharedKernel: true,
+			registry: new Map([['I', toyUser('toy-spin.wat')]]),
+			virtualClock: true,
+			...options
+		});
+		const machine = new Machine({
+			...r.machineOptions,
+			now: () => {
+				t += cost;
+				if (++reads === jumpAt) t += stall;
+				return t;
+			}
+		});
+		await r.run(machine, () => r.output().includes('parent ok'));
+		machine.type('i');
+		let from: { clock: bigint; host: bigint } | undefined;
+		let rate = 0;
+		await r.run(machine, () => {
+			rate = Math.max(rate, machine.stats.stepRate);
+			const yields = machine.stats.fuelYields;
+			if (!from && yields >= 24) from = { clock: machine.clockNs, host: t };
+			return yields >= 48;
+		});
+		return { rate, clock: machine.clockNs - from!.clock, host: t - from!.host };
+	}
+
+	it('adds to the clock the share of host time that recent pump iterations took beyond what it counted', async () => {
+		// each iteration reads the clock three times, so the host spends 3 ms where the clock counts 1
+		const slow = await spinClock(1_000_000n);
+		expect(slow.rate).toBeGreaterThan(43_500);
+		expect(slow.rate).toBeLessThan(43_900);
+		expect(Number(slow.clock) / Number(slow.host)).toBeGreaterThan(0.97);
+		expect(Number(slow.clock) / Number(slow.host)).toBeLessThan(1.03);
+		expect((await spinClock(0n)).rate).toBe(0);
+		expect((await spinClock(1_000_000n, { virtualClock: false })).rate).toBe(0);
+	});
+
+	it('charges one host stall no more than a few ordinary iterations, wherever it lands', async () => {
+		const clocks: number[] = [];
+		for (let at = 96; at < 126; at++) {
+			const stalled = await spinClock(1_000_000n, {}, at);
+			expect(stalled.rate).toBeLessThan(44_000);
+			clocks.push(Number(stalled.clock));
+		}
+		// 24 iterations of 3 ms; a stall inside a slice adds the slice cap and the iteration's capped share
+		expect(Math.max(...clocks)).toBeLessThan(72_000_000 + 36_000_000);
+		expect(Math.max(...clocks)).toBeGreaterThan(72_000_000 + 25_000_000);
+	});
+
 	it('restores a clock that continues from the checkpoint', async () => {
 		const r = rig({ asyncify: true, sharedKernel: true });
 		const machine = new Machine(r.machineOptions);
@@ -496,6 +696,28 @@ describe('Machine', () => {
 			await r.run(machine, () => (r.output().match(/user back/g) ?? []).length === round);
 			expect(machine.stats.signals).toBe(round);
 		}
+		expect(machine.crashed).toBeNull();
+	});
+
+	it("never runs a guest catch_all on the stack of a task the kernel released, but catches the guest's own throw", async () => {
+		const r = rig({
+			sharedKernel: true,
+			registry: new Map([['U', toyThrow('toy-catch.wat')]])
+		});
+		const machine = new Machine(r.machineOptions);
+		await r.run(machine, () => r.output().includes('parent ok'));
+		machine.type('u');
+		const flags = new Uint32Array(machine.memory.buffer, 0x8f0, 2);
+		await r.run(machine, () => flags[1] === 1);
+		await r.run(machine, () => false);
+		new DataView(machine.memory.buffer).setUint32(0x854, 3, true);
+		machine.type(' ');
+		await r.run(machine, () => r.output().includes('echo: '));
+		await new Promise((done) => setTimeout(done, 5));
+		expect(machine.stats.abandonedStacks).toBe(1);
+		// the handler around the park set 0x8f0; the handler around the guest's own throw set 0x8f4
+		expect([...flags]).toEqual([0, 1]);
+		expect(r.output()).not.toContain('user back');
 		expect(machine.crashed).toBeNull();
 	});
 
@@ -1150,6 +1372,61 @@ describe('Machine', () => {
 		// SIGILL for unreachable, unblocked first
 		expect(view.getUint32(0x800, true)).toBe(4);
 		expect(view.getUint32(0x804, true)).toBe(1 << 3);
+		machine.type('s');
+		expect(await r.run(machine, () => r.output().includes('parent back ok'))).not.toBe(
+			'crashed'
+		);
+		expect(machine.crashed).toBeNull();
+	});
+
+	it('ends a task whose static constructors throw with SIGABRT, as std::terminate does, and keeps the machine running', async () => {
+		const r = rig({
+			sharedKernel: true,
+			registry: new Map([['F', toyThrow('toy-ctor.wat')]])
+		});
+		const machine = new Machine(r.machineOptions);
+		await r.run(machine, () => r.output().includes('parent ok'));
+		machine.type('f');
+		await r.run(machine, () => r.output().includes('fatal signal'));
+		const view = new DataView(machine.memory.buffer);
+		expect(view.getUint32(0x800, true)).toBe(6);
+		expect(view.getUint32(0x804, true)).toBe(1 << 5);
+		machine.type('s');
+		expect(await r.run(machine, () => r.output().includes('parent back ok'))).not.toBe(
+			'crashed'
+		);
+		expect(machine.crashed).toBeNull();
+	});
+
+	it.each([
+		[
+			'runs the constructors from _start, not before it, when the program says so',
+			true,
+			[1, 0]
+		],
+		['runs the constructors once before _start for a program that does not', false, [2, 1]]
+	])('%s', async (_name, marker, counts) => {
+		const r = rig({ sharedKernel: true, registry: new Map([['F', toyLate(marker)]]) });
+		const machine = new Machine(r.machineOptions);
+		await r.run(machine, () => r.output().includes('parent ok'));
+		machine.type('f');
+		await r.run(machine, () => r.output().includes('user back'));
+		// the count the constructors reached, then the count _start found when it began
+		expect([...new Uint32Array(machine.memory.buffer, 0x8f0, 2)]).toEqual(counts);
+		expect(machine.crashed).toBeNull();
+	});
+
+	it("ends a task with SIGABRT when the host's abort fires inside a guest catch_all, whose handler never runs", async () => {
+		const r = rig({
+			sharedKernel: true,
+			registry: new Map([['F', toyThrow('toy-abort.wat')]])
+		});
+		const machine = new Machine(r.machineOptions);
+		await r.run(machine, () => r.output().includes('parent ok'));
+		machine.type('f');
+		await r.run(machine, () => r.output().includes('fatal signal'));
+		expect(new DataView(machine.memory.buffer).getUint32(0x800, true)).toBe(6);
+		expect(new Uint32Array(machine.memory.buffer, 0x8f0, 1)[0]).toBe(0);
 		machine.type('s');
 		expect(await r.run(machine, () => r.output().includes('parent back ok'))).not.toBe(
 			'crashed'
@@ -1893,6 +2170,36 @@ describe('Machine', () => {
 			expect(restored.crashed).toBeFalsy();
 		});
 
+		it("rebuilds a program without its start function rewriting the data image, which an exited task's region may no longer hold", async () => {
+			const r = rig({
+				asyncify: true,
+				sharedKernel: true,
+				registry: new Map([['I', evacuated('toy-evac.wat', 64)]])
+			});
+			const machine = new Machine(r.machineOptions);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('i');
+			await r.run(machine, () => machine.stats.fuelYields >= 10);
+			const snapshot = await machine.checkpoint();
+			const at = snapshot.runners.find((s) => s.program)!.user!.dataStart;
+			const saved = { ...snapshot, memory: snapshot.memory.slice() };
+			// the instance's start function writes its data segments as it is made
+			const proto = Machine.prototype as any;
+			const instantiate = proto.instantiateUser;
+			proto.instantiateUser = function (...args: unknown[]) {
+				const instance = instantiate.apply(this, args);
+				new Uint8Array(this.memory.buffer).fill(0xaa, at, at + 64);
+				return instance;
+			};
+			try {
+				const restored = await Machine.restore(r.machineOptions, saved);
+				const span = new Uint8Array(restored.memory.buffer).subarray(at, at + 64);
+				expect([...span]).toEqual([...saved.memory.subarray(at, at + 64)]);
+			} finally {
+				proto.instantiateUser = instantiate;
+			}
+		});
+
 		it('finishes a task inside a user-mode interrupt before it checkpoints, so a restore never skips its kernel half', async () => {
 			const r = rig({
 				asyncify: true,
@@ -2325,6 +2632,21 @@ describe('Machine', () => {
 			expect(stream.feed(raw.subarray(4000), 1 << 30)).toBe(-1);
 		});
 
+		it('takes a stream that decodes to exactly the bound and refuses one byte past it', async () => {
+			const PIECE = 1 << 20;
+			const stream = (size: number) =>
+				Buffer.concat([deflateRawSync(Buffer.alloc(size, 'bound ')), Buffer.alloc(9)]);
+			const m = await started({ maximumInflateBytes: 2 * PIECE });
+			const exact = call(m, 8);
+			expect(feed(m, exact, stream(2 * PIECE))).toBe(1);
+			call(m, 10, exact, FEED);
+			expect(new Uint32Array(m.memory.buffer.slice(FEED, FEED + 16))[0]).toBe(2 * PIECE);
+			expect(call(m, 12, exact, OUT, 63)).toBe(32768);
+			const n = await started({ maximumInflateBytes: 2 * PIECE });
+			expect(feed(n, call(n, 8), stream(2 * PIECE + 1))).toBe(-2);
+			expect(n.stats.inflates).toBe(0);
+		});
+
 		it('holds no more pieces across tasks than the machine total, and gives them back when a task is released', async () => {
 			const m = await started({ maximumInflateBytes: 3 << 20 });
 			const PIECE = 1 << 20;
@@ -2526,6 +2848,34 @@ describe('Machine', () => {
 			expect(snapshot.syncWrites).toBe(true);
 		});
 
+		it("hands a sync walk's files to fileSync before any is answered, so one commit can take them", async () => {
+			const gates: (() => void)[] = [];
+			const r = rig({
+				asyncify: true,
+				registry: new Map([['Z', toyUser('toy-sync-writes.wat', true)]]),
+				fileSync: () => new Promise<void>((resolve) => gates.push(resolve))
+			});
+			const machine = new Machine(r.machineOptions);
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('n');
+			const done = r.run(machine, () => r.output().includes('user back'));
+			const arrived = async (n: number) => {
+				for (let i = 0; i < 2000 && gates.length < n; i++)
+					await new Promise((resolve) => setTimeout(resolve, 1));
+				expect(gates).toHaveLength(n);
+			};
+			// the O_SYNC write and the msync each wait alone; the walk's file and removal arrive together
+			await arrived(1);
+			gates[0]!();
+			await arrived(2);
+			gates[1]!();
+			await arrived(4);
+			gates[2]!();
+			gates[3]!();
+			await done;
+			expect(machine.stats).toMatchObject({ syncWalks: 1, fileRemovals: 1 });
+		});
+
 		it('asks for the runtime option when a feature needs the router', () => {
 			for (const option of [
 				{ syscallCache: true as const },
@@ -2571,6 +2921,37 @@ describe('Machine', () => {
 			const again = (machine as any).userEnv(task, global(), global(), global());
 			expect(machine.stats.routeBuilds).toBe(1);
 			expect(again.__wasm_syscall_5).toBe(first.__wasm_syscall_5);
+		});
+
+		it('writes the route global only when its value changes', async () => {
+			const r = rig({
+				sharedKernel: true,
+				syscallCache: true,
+				registry: new Map([['T', toyUser('toy-statx.wat')]])
+			});
+			const machine = new Machine(r.machineOptions);
+			const route = (machine as any).route as WebAssembly.Global;
+			const real = Object.getOwnPropertyDescriptor(WebAssembly.Global.prototype, 'value')!;
+			const writes: number[] = [];
+			Object.defineProperty(route, 'value', {
+				get: () => real.get!.call(route),
+				set: (v: number) => (writes.push(v), real.set!.call(route, v))
+			});
+			await r.run(machine, () => r.output().includes('parent ok'));
+			machine.type('t');
+			await r.run(machine, () => r.output().includes('handled'));
+			machine.type('r');
+			await r.run(machine, () => r.output().includes('user back'));
+			// the machine resumed tasks all along, and no write repeated the value before it
+			expect(writes.every((v, i) => v !== (i ? writes[i - 1] : ROUTE_WATCH))).toBe(true);
+			writes.length = 0;
+			const set = (value: number) => (machine as any).setRoute(value);
+			set(ROUTE_HOOK);
+			set(ROUTE_HOOK);
+			set(ROUTE_WATCH);
+			set(ROUTE_WATCH);
+			expect(writes).toEqual([ROUTE_HOOK, ROUTE_WATCH]);
+			expect(real.get!.call(route)).toBe(ROUTE_WATCH);
 		});
 
 		describe.each([
@@ -2628,6 +3009,30 @@ describe('Machine', () => {
 					statxMisses: 2,
 					statxFills: 1,
 					statxMismatches: 0
+				});
+			});
+
+			it('sends a relative path to the kernel with no hook and no query', async () => {
+				const { r, machine } = statxRig(true);
+				const asked: string[] = [];
+				const host = machine as any;
+				const hook = host.syscallHook.bind(host);
+				host.syscallHook = (...a: unknown[]) => (
+					a[3] === 291 && asked.push('hook'),
+					hook(...a)
+				);
+				const prepare = host.statxPrepare.bind(host);
+				host.statxPrepare = (...a: unknown[]) => (asked.push('query'), prepare(...a));
+				await r.run(machine, () => r.output().includes('parent ok'));
+				machine.type('t');
+				await r.run(machine, () => r.output().includes('handled'));
+				// the kernel saw all three statx calls; only the cold absolute path was asked of the host
+				expect(word(machine, 0x860)).toBe(2);
+				expect(asked).toEqual([directFill ? 'query' : 'hook']);
+				expect(machine.stats).toMatchObject({
+					statxHits: 1,
+					statxMisses: 2,
+					statxFills: 1
 				});
 			});
 
@@ -3040,6 +3445,465 @@ describe('Machine', () => {
 				expect(at(child.length)).toBe(-14);
 				expect(at(child.length - 2)).toBe(-14);
 				expect(at(0x101)).toBe(-14);
+			});
+		});
+
+		describe("a fork child's pooled instance and memory", () => {
+			const empty = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+			// a custom section `gmux.data` with a four-byte word, as a program that names the data it needs
+			const withData = [...empty, 0, 14, 9, ...Buffer.from('gmux.data'), 0x20, 0, 0, 0];
+			const poolRig = (bytes = empty, options: Record<string, unknown> = {}) => {
+				const machine = new Machine({ ...rig().machineOptions, ...options });
+				const inner = machine as any;
+				inner.shared = {};
+				const module = new WebAssembly.Module(new Uint8Array(bytes));
+				const loader = { libs: [] as unknown[], slots: [] as unknown[] };
+				inner.dls.set(0x2000, loader);
+				const memory = () =>
+					new WebAssembly.Memory({ initial: 2, maximum: 64, shared: true });
+				const pair = (mm: number, extra: Record<string, unknown> = {}) => ({
+					module,
+					memory: memory(),
+					exports: {},
+					stackPointer: new WebAssembly.Global({ value: 'i32', mutable: true }, 0),
+					loader,
+					dl: {},
+					dataStart: 0x2000,
+					tableStart: 8,
+					fp: null,
+					unwinding: null,
+					asyncState: null,
+					mm,
+					started: true,
+					ended: false,
+					gone: false,
+					...extra
+				});
+				const user = { module, hash: 'x', dataStart: 0x2000, tableStart: 8 };
+				const runner = { instance: { exports: { wasm_current_mm: () => 1 } }, user };
+				const imports = inner.rawImports(() => runner);
+				const fork = (top = 0) => ({
+					parent: runner,
+					top,
+					sp: 0,
+					entry: 'start',
+					globals: []
+				});
+				return { machine, inner, module, loader, pair, runner, imports, fork, memory };
+			};
+			const zeroed = (memory: WebAssembly.Memory, from: number, to: number) =>
+				new Uint8Array(memory.buffer).subarray(from, to).every((b) => b === 0);
+
+			it.each(['its program ends first', 'its mm is forgotten first'])(
+				'keeps a pair once its program is over and its mm forgotten, when %s, with the mapped spans noted stale',
+				(order) => {
+					const { machine, inner, pair, imports } = poolRig();
+					const p = pair(5);
+					new Uint8Array(p.memory.buffer).fill(0xaa, 0x100, 0x300);
+					inner.memSpans.set(p.memory, [0x100, 0x200, 0x200, 0x300]);
+					inner.forkBundles.set(5, p);
+					const ended = () => inner.forkEnded({}, p);
+					const forgotten = () => imports.wasm_user_forget(5);
+					const [first, second] = order.includes('program')
+						? [ended, forgotten]
+						: [forgotten, ended];
+					first();
+					expect(inner.forkPool.get(p.module) ?? []).toEqual([]);
+					expect(inner.memStale.get(p.memory)).toBeUndefined();
+					second();
+					expect(inner.forkPool.get(p.module)).toEqual([p]);
+					expect(inner.memStale.get(p.memory)).toEqual([0x100, 0x300]);
+					expect(inner.memSpans.has(p.memory)).toBe(false);
+					expect(inner.forkBundles.size).toBe(0);
+					expect(machine.stats.forkRecycleReturns).toBe(1);
+				}
+			);
+
+			it('zeroes only the stale spans its next fork does not copy over, before the child runs', () => {
+				const { machine, inner, pair, fork, imports } = poolRig();
+				const p = pair(5, { ended: true, gone: true });
+				const bytes = new Uint8Array(p.memory.buffer);
+				bytes.fill(0xaa, 0x100, 0x300);
+				bytes.fill(0xbb, 0x1000, 0x1100);
+				bytes.fill(0xcc, 0x2000, 0x2100);
+				inner.memSpans.set(p.memory, [0x100, 0x300, 0x1000, 0x1100, 0x2000, 0x2100]);
+				inner.forkSettle(p);
+				expect(zeroed(p.memory, 0x100, 0x300)).toBe(false);
+				expect(inner.memStale.get(p.memory)).toEqual([
+					0x100, 0x300, 0x1000, 0x1100, 0x2000, 0x2100
+				]);
+				// the fork copies 0x100 to 0x200 over its first span and nothing over the others
+				new Uint8Array(machine.memory.buffer).fill(0x5a, 0x100, 0x200);
+				const f = fork();
+				inner.pendingFork = f;
+				imports.wasm_user_mapped(7, 0x100, 0x200);
+				inner.pendingFork = null;
+				expect(inner.privateMemories.get(7)).toBe(p.memory);
+				expect(inner.memStale.get(p.memory)).toEqual([
+					0x200, 0x300, 0x1000, 0x1100, 0x2000, 0x2100
+				]);
+				expect(machine.stats.forkMappedBytes).toBe(0x100);
+				inner.forkScrub(p.memory);
+				expect(machine.stats.forkScrubbedBytes).toBe(0x300);
+				expect(inner.memStale.has(p.memory)).toBe(false);
+				const after = new Uint8Array(p.memory.buffer);
+				expect(after.subarray(0x100, 0x200).every((b) => b === 0x5a)).toBe(true);
+				// nothing of the last child's is left anywhere else
+				expect(after.every((b, i) => (i >= 0x100 && i < 0x200) || b === 0)).toBe(true);
+			});
+
+			it('zeroes the stale spans when the child starts, whether or not the pair still fits', async () => {
+				const { inner, pair, fork, runner } = poolRig();
+				const p = pair(5);
+				new Uint8Array(p.memory.buffer).fill(0xaa, 0x100, 0x200);
+				inner.memStale.set(p.memory, [0x100, 0x200]);
+				inner.dls.set(0x2000, { libs: [], slots: [] });
+				const child = { ...runner, forkOf: { ...fork(), pooled: p } };
+				// no kernel behind the child: it fails once past the scrub
+				await expect(inner.forkChildStarts(child)).rejects.toThrow();
+				expect(zeroed(p.memory, 0x100, 0x200)).toBe(true);
+				expect(inner.memStale.has(p.memory)).toBe(false);
+			});
+
+			it('keeps the stale spans of a pair whose child never started until a later fork takes it', () => {
+				const { inner, pair } = poolRig();
+				const p = pair(5, { started: false, gone: true });
+				new Uint8Array(p.memory.buffer).fill(0xaa, 0x100, 0x200);
+				inner.memStale.set(p.memory, [0x100, 0x200]);
+				new Uint8Array(p.memory.buffer).fill(0xbb, 0x180, 0x400);
+				inner.memSpans.set(p.memory, [0x180, 0x400]);
+				inner.forkSettle(p);
+				expect(inner.memStale.get(p.memory)).toEqual([0x100, 0x400]);
+				inner.forkScrub(p.memory);
+				expect(zeroed(p.memory, 0, p.memory.buffer.byteLength)).toBe(true);
+			});
+
+			it('drops the oldest idle pairs past the byte cap, across programs, and keeps none under a cap of zero', () => {
+				const page = 0x10000;
+				const { machine, inner, pair } = poolRig(empty, { recyclePoolBytes: 5 * page });
+				const other = new WebAssembly.Module(new Uint8Array(withData));
+				const kept = [
+					pair(1, { ended: true, gone: true }),
+					pair(2, { ended: true, gone: true, module: other }),
+					pair(3, { ended: true, gone: true })
+				];
+				kept.forEach((p, i) => {
+					// each memory is two pages: two pairs fit in the cap, a third does not
+					inner.forkSettle(p);
+					expect(inner.forkPool.get(p.module)).toContain(p);
+					expect(machine.stats.forkRecycleEvictions).toBe(i < 2 ? 0 : 1);
+				});
+				expect(inner.forkPool.get(kept[1]!.module)).toEqual([kept[1]]);
+				expect(inner.forkPool.get(kept[0]!.module)).toEqual([kept[2]]);
+				expect(machine.stats.forkRecycleEvictions).toBe(1);
+				const none = poolRig(empty, { recyclePoolBytes: 0 });
+				none.inner.forkSettle(none.pair(1, { ended: true, gone: true }));
+				expect(none.inner.forkPool.get(none.module)).toEqual([]);
+				expect(none.machine.stats.forkRecycleEvictions).toBe(1);
+			});
+
+			it('keeps a pair whose child never started, once its mm is forgotten', () => {
+				const { inner, pair, imports } = poolRig();
+				const p = pair(5, { started: false });
+				inner.forkBundles.set(5, p);
+				imports.wasm_user_forget(5);
+				expect(inner.forkPool.get(p.module)).toEqual([p]);
+			});
+
+			const spoiled: [string, (p: any, loader: any) => unknown, Record<string, unknown>][] = [
+				['an unwind under way', (p) => (p.unwinding = { value: 1 }), {}],
+				['an asyncify state', (p) => (p.asyncState = () => 2), {}],
+				['a parked program', () => {}, { resume: () => {} }],
+				['a checkpoint holding it', () => {}, { checkpointed: true }],
+				['a loaded library', (_p, loader) => loader.libs.push({}), {}]
+			];
+			it.each(spoiled)('never keeps a pair left with %s', (_name, spoil, runner) => {
+				const { machine, inner, loader, pair, imports } = poolRig();
+				const p = pair(5);
+				spoil(p, loader);
+				inner.forkBundles.set(5, p);
+				inner.forkEnded(runner, p);
+				imports.wasm_user_forget(5);
+				expect(inner.forkPool.get(p.module) ?? []).toEqual([]);
+				expect(machine.stats.forkRecycleReturns).toBe(0);
+			});
+
+			it('keeps two pairs of a program at most, the newest, and drops one made for a loader the process no longer has', () => {
+				const { machine, inner, loader, pair } = poolRig();
+				const kept = [1, 2, 3].map((mm) => pair(mm, { ended: true, gone: true }));
+				for (const p of kept) inner.forkSettle(p);
+				expect(inner.forkPool.get(kept[0]!.module)).toEqual(kept.slice(1, 3));
+				expect(machine.stats.forkRecycleReturns).toBe(3);
+				const other = { libs: [], slots: [] };
+				inner.dls.set(0x2000, other);
+				const fresh = pair(4, { loader: other, ended: true, gone: true });
+				inner.forkSettle(fresh);
+				expect(inner.forkPool.get(fresh.module)).toEqual([fresh]);
+				expect(loader).not.toBe(other);
+			});
+
+			it('hands a pair to a fork of the same program, data start and table start with the same loader, and to no other', () => {
+				const { inner, pair, runner, fork } = poolRig();
+				const p = pair(0);
+				inner.forkPool.set(p.module, [p]);
+				const of = (user: Record<string, unknown>) => ({
+					...fork(),
+					parent: { ...runner, user: { ...runner.user, ...user } }
+				});
+				expect(inner.takeForkPooled(of({ tableStart: 9 }), 7)).toBeUndefined();
+				expect(inner.takeForkPooled(of({ dataStart: 0x3000 }), 7)).toBeUndefined();
+				inner.dls.set(0x2000, { libs: [], slots: [] });
+				expect(inner.takeForkPooled(of({}), 7)).toBeUndefined();
+				inner.dls.set(0x2000, p.loader);
+				p.loader.libs.push({});
+				expect(inner.takeForkPooled(of({}), 7)).toBeUndefined();
+				p.loader.libs.length = 0;
+				const f = of({});
+				expect(inner.takeForkPooled(f, 7)).toBe(p);
+				expect(p).toMatchObject({ mm: 7, started: false, ended: false, gone: false });
+				expect(inner.forkBundles.get(7)).toBe(p);
+				expect((f as any).pooled).toBe(p);
+				expect(inner.forkPool.get(p.module)).toEqual([]);
+			});
+
+			it('gives a fork child the pooled memory for its mm and copies a mapping into it', () => {
+				const { machine, inner, pair, fork, imports } = poolRig();
+				const p = pair(0);
+				inner.forkPool.set(p.module, [p]);
+				new Uint8Array(machine.memory.buffer).fill(0x5a, 0x2000, 0x2040);
+				const f = fork();
+				inner.pendingFork = f;
+				imports.wasm_user_mapped(2, 0x2000, 0x3000);
+				inner.pendingFork = null;
+				expect(inner.privateMemories.get(2)).toBe(p.memory);
+				expect(inner.forkChildren.get(2)).toBe(f);
+				expect(inner.memSpans.get(p.memory)).toEqual([0x2000, 0x3000]);
+				expect(
+					new Uint8Array(p.memory.buffer)
+						.subarray(0x2000, 0x2040)
+						.every((b) => b === 0x5a)
+				).toBe(true);
+				expect(machine.stats.forkRecycledStarts).toBe(0);
+			});
+
+			it("copies a fork parent's spill mapping only up to the frames it holds", () => {
+				const { machine, inner, fork, imports } = poolRig();
+				new Uint8Array(machine.memory.buffer).fill(0xaa, 0x1000, 0x3000);
+				new Uint8Array(machine.memory.buffer).fill(0xbb, 0x4000, 0x5000);
+				inner.forkSpills.set(1, 0x1000);
+				inner.pendingFork = fork(0x1100);
+				imports.wasm_user_mapped(2, 0x1000, 0x3000);
+				imports.wasm_user_mapped(2, 0x4000, 0x5000);
+				inner.pendingFork = null;
+				const child = new Uint8Array(inner.privateMemories.get(2).buffer);
+				expect(child.subarray(0x1000, 0x1100).every((b) => b === 0xaa)).toBe(true);
+				expect(child.subarray(0x1100, 0x3000).every((b) => b === 0)).toBe(true);
+				expect(child.subarray(0x4000, 0x5000).every((b) => b === 0xbb)).toBe(true);
+				expect(machine.stats.forkMappedBytes).toBe(0x100 + 0x1000);
+			});
+
+			it('hands a fork child the spill mapping its frames spilled into, for the forks it makes', () => {
+				const { inner, runner, fork } = poolRig();
+				const child = {
+					instance: { exports: { wasm_current_mm: () => 2 } },
+					user: runner.user
+				};
+				inner.forkChildren.set(2, { ...fork(0x1100), spill: 0x1000 });
+				expect(inner.adoptForkChild(child)).toBe(true);
+				expect(inner.forkSpills.get(2)).toBe(0x1000);
+				// a parent that never spilled leaves the child to map its own
+				const other = {
+					instance: { exports: { wasm_current_mm: () => 3 } },
+					user: runner.user
+				};
+				inner.forkChildren.set(3, fork(0x1100));
+				expect(inner.adoptForkChild(other)).toBe(true);
+				expect(inner.forkSpills.has(3)).toBe(false);
+			});
+
+			it('keeps the loader of an image that loaded nothing across an exec at its data start, and drops any other', () => {
+				const { machine, inner } = poolRig();
+				const loader = new DlProcess(machine.memory, new Map(), () => '', 0x2000);
+				loader.exe = { hash: 'old' };
+				inner.dls.set(0x2000, loader);
+				inner.freshDl(0x2000, machine.memory);
+				expect(inner.dls.get(0x2000)).toBe(loader);
+				expect(loader.exe).toBeNull();
+				// another memory, a refused library, or a loaded one: a new loader at the next program
+				inner.freshDl(
+					0x2000,
+					new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true })
+				);
+				expect(inner.dls.has(0x2000)).toBe(false);
+				loader.fail('no');
+				inner.dls.set(0x2000, loader);
+				inner.freshDl(0x2000, machine.memory);
+				expect(inner.dls.has(0x2000)).toBe(false);
+			});
+
+			it('makes a pair for a build whose start function leaves the parent data alone, and for no other', () => {
+				const make = (clobber: boolean) => {
+					const rigged = poolRig(withData);
+					const { inner, module, memory, pair } = rigged;
+					const mem = memory();
+					const child = { ...rigged.runner, user: rigged.runner.user };
+					inner.privateMemories.set(1, mem);
+					const before = inner.forkProbe(child);
+					expect(before).toHaveLength(0x20);
+					if (clobber) new Uint8Array(mem.buffer)[0x2004] = 9;
+					const made = {
+						ux: { gmux_ckpt: {}, gmux_fp: {}, gmux_unwinding: {} },
+						global: pair(0).stackPointer,
+						dl: {}
+					};
+					inner.forkKeep(child, made, before);
+					return { inner, child, module };
+				};
+				const kept = make(false);
+				expect(kept.inner.forkChecked.get(kept.module)).toBe(true);
+				expect(kept.child.forkProgram).toMatchObject({
+					module: kept.module,
+					mm: 1,
+					started: true
+				});
+				expect(kept.inner.forkBundles.get(1)).toBe(kept.child.forkProgram);
+				const clobbered = make(true);
+				expect(clobbered.inner.forkChecked.get(clobbered.module)).toBe(false);
+				expect(clobbered.child.forkProgram).toBeUndefined();
+				// no data note, nothing to compare: never kept
+				const bare = poolRig();
+				const child = { ...bare.runner };
+				bare.inner.privateMemories.set(1, bare.memory());
+				expect(bare.inner.forkProbe(child)).toBeNull();
+				bare.inner.forkKeep(
+					child,
+					{ ux: { gmux_ckpt: {} }, global: bare.pair(0).stackPointer, dl: {} },
+					null
+				);
+				expect((child as any).forkProgram).toBeUndefined();
+			});
+
+			// a module that exports one mutable i32 global under each name
+			const globalsModule = (...names: string[]) =>
+				new WebAssembly.Module(
+					new Uint8Array([
+						...empty,
+						6,
+						1 + names.length * 5,
+						names.length,
+						...names.flatMap(() => [0x7f, 1, 0x41, 0, 0x0b]),
+						7,
+						1 + names.reduce((n, k) => n + k.length + 3, 0),
+						names.length,
+						...names.flatMap((k, i) => [k.length, ...Buffer.from(k), 3, i])
+					])
+				);
+
+			it('names the exported globals of a module once, for every instance of it', () => {
+				const { inner } = poolRig();
+				const a = globalsModule('gmux_g1', 'other', 'gmux_g22');
+				const b = globalsModule('gmux_g3');
+				const ins = (module: WebAssembly.Module) =>
+					new WebAssembly.Instance(module).exports as Record<string, any>;
+				const [one, two, three] = [ins(a), ins(a), ins(b)];
+				const same = (list: unknown[], want: unknown[]) =>
+					list.length === want.length && list.every((g, i) => g === want[i]);
+				expect(same(inner.globalList(a, one), [one.gmux_g1, one.gmux_g22])).toBe(true);
+				expect(inner.globalList(a, one)).toBe(inner.globalList(a, one));
+				expect(same(inner.globalList(a, two), [two.gmux_g1, two.gmux_g22])).toBe(true);
+				expect(same(inner.globalList(b, three), [three.gmux_g3])).toBe(true);
+			});
+
+			it('lists the globals themselves once, in name order, and sets a child by index', async () => {
+				const { inner, loader, pair, fork, runner } = poolRig();
+				const global = (value: number) =>
+					new WebAssembly.Global({ value: 'i32', mutable: true }, value);
+				const module = globalsModule('gmux_g1', 'gmux_g22');
+				const exports = new WebAssembly.Instance(module).exports as Record<string, any>;
+				const list = inner.globalList(module, exports);
+				expect(list).toEqual([exports.gmux_g1, exports.gmux_g22]);
+				expect(inner.globalList(module, exports)).toBe(list);
+				const ux = {
+					gmux_g1: global(0),
+					gmux_g22: global(0),
+					gmux_fp: global(0),
+					gmux_unwinding: global(1)
+				};
+				const p = pair(5, { exports: ux });
+				inner.dls.set(0x2000, loader);
+				const child = {
+					...runner,
+					user: { module },
+					forkOf: { ...fork(0x1234), globals: [11, 22], pooled: p }
+				};
+				// no kernel behind the child: it fails once past the setup
+				await expect(inner.forkChildStarts(child)).rejects.toThrow();
+				expect(ux.gmux_g1.value).toBe(11);
+				expect(ux.gmux_g22.value).toBe(22);
+				expect(ux.gmux_fp.value).toBe(0x1234);
+				expect(ux.gmux_unwinding.value).toBe(0);
+			});
+
+			it('keeps as many idle pairs as the most children alive at once over the last 32 forks, up to the seam', () => {
+				const { inner, pair } = poolRig();
+				inner.forkPairs = 4;
+				const live = (n: number) => {
+					inner.forkBundles.clear();
+					for (let i = 1; i <= n; i++) inner.forkBundles.set(i, pair(i));
+				};
+				const forks = () => {
+					for (let i = 0; i < 32; i++) inner.forkFollow();
+				};
+				expect(inner.forkWant).toBe(2);
+				live(3);
+				forks();
+				expect(inner.forkWant).toBe(3);
+				live(1);
+				forks();
+				expect(inner.forkWant).toBe(3);
+				forks();
+				expect(inner.forkWant).toBe(1);
+				const kept = [1, 2, 3].map((mm) => pair(mm, { ended: true, gone: true }));
+				for (const p of kept) inner.forkSettle(p);
+				expect(inner.forkPool.get(kept[0]!.module)).toEqual([kept[2]]);
+				inner.forkWant = 4;
+				inner.forkPairs = 2;
+				for (const p of kept) inner.forkSettle(p);
+				expect(inner.forkPool.get(kept[0]!.module)).toEqual(kept.slice(1, 3));
+			});
+
+			it("copies a mapping past the child memory's end by growing it, and into the grown view", () => {
+				const { machine, inner, fork, imports } = poolRig();
+				new Uint8Array(machine.memory.buffer).fill(0x11, 0x1000, 0x1100);
+				new Uint8Array(machine.memory.buffer).fill(0x22, 0x20000, 0x20100);
+				inner.pendingFork = fork();
+				imports.wasm_user_mapped(2, 0x1000, 0x1100);
+				const mem = inner.privateMemories.get(2);
+				expect(mem.buffer.byteLength).toBe(0x10000);
+				imports.wasm_user_mapped(2, 0x20000, 0x20100);
+				inner.pendingFork = null;
+				expect(mem.buffer.byteLength).toBe(0x30000);
+				const child = new Uint8Array(mem.buffer);
+				expect(child.subarray(0x1000, 0x1100).every((b) => b === 0x11)).toBe(true);
+				expect(child.subarray(0x20000, 0x20100).every((b) => b === 0x22)).toBe(true);
+			});
+
+			it('wants more idle pairs as soon as more children are alive', () => {
+				const { inner, pair } = poolRig();
+				for (const mm of [1, 2, 3, 4]) inner.forkBundles.set(mm, pair(mm));
+				inner.forkFollow();
+				expect(inner.forkWant).toBe(4);
+				expect(inner.forkPairs).toBe(3);
+			});
+
+			it('zeroes a stale span that ends past the memory as far as the memory goes', () => {
+				const { inner, pair } = poolRig();
+				const p = pair(5);
+				const size = p.memory.buffer.byteLength;
+				new Uint8Array(p.memory.buffer).fill(0xaa, size - 0x100, size);
+				inner.memStale.set(p.memory, [size - 0x100, size + 0x4000]);
+				inner.forkScrub(p.memory);
+				expect(zeroed(p.memory, size - 0x100, size)).toBe(true);
 			});
 		});
 
@@ -3724,3 +4588,13 @@ function netStats(): NetStats {
 		netBorrowed: 0
 	};
 }
+
+describe('fork pool defaults by host', () => {
+	it('keeps one pair in 16 MiB on Cloudflare', () => {
+		expect(forkPoolDefaults('Cloudflare-Workers')).toEqual({ pairs: 1, bytes: 16 << 20 });
+	});
+	it('keeps three pairs in 64 MiB off Cloudflare', () => {
+		expect(forkPoolDefaults('Node.js/26')).toEqual({ pairs: 3, bytes: 64 << 20 });
+		expect(forkPoolDefaults(undefined)).toEqual({ pairs: 3, bytes: 64 << 20 });
+	});
+});
