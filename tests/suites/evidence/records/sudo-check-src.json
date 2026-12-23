@@ -1,0 +1,73 @@
+{
+	"case": "sudo-check-src",
+	"fixture": "sudo",
+	"arm": "census-wasm32",
+	"partial": true,
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "sudo 1.9.17p2 built in gmux-gate-alpine (musl, BusyBox 1.36.1) on paisley-park, --memory 4g --cpus 4, no --privileged, default capabilities, work in a tmpfs",
+		"gmux": "the census wasm32 build (same tarball, same options, --without-pam) on build/kernel in node on the Mac, a fresh machine per group"
+	},
+	"commands": {
+		"all": "NATIVE_HOST=paisley-park OUT=<dir> FUEL_CACHE=<dir> bash tests/suites/sudo.sh <sudo.wasm> <sudo.evac.wasm> <sudo-who.wasm> <sudo-1.9.17p2.tar.gz> <check tree>"
+	},
+	"inputs": [
+		{
+			"name": "sudo-1.9.17p2.tar.gz",
+			"sha256": "4a38a1ab3adb1199257edc2a7c4a2bd714665eb605b04368843b06dada2cfcfb"
+		},
+		{
+			"name": "sudo.wasm (census round 83)",
+			"sha256": "07729c91f1034add2ece901f384133c2091b7752fee040d4cdb982f9f41caf51"
+		},
+		{
+			"name": "sudo.evac.wasm",
+			"sha256": "b3a389b4bda415331aab15b0ee55b157e90cb1ad1e77f0e537cac1b824230216"
+		},
+		{
+			"name": "sudo-who.wasm",
+			"sha256": "24c5488ef3e2f099785855e24ee1e3fb00e9783918189727e498d2a7c444f6a1"
+		}
+	],
+	"environment": {
+		"host": "paisley-park (native arm), the Mac (machine arm)",
+		"node": "v26.13.1",
+		"module_sha256": "07729c91f1034add2ece901f384133c2091b7752fee040d4cdb982f9f41caf51",
+		"manifest_inputs": "1cd9a67771bf4b01bb63f346bff31b9d469caebd41dd4e55d6425cafc08bc785"
+	},
+	"log": "sudo-run/summary.txt",
+	"status": "correctness-only",
+	"outputs": [
+		{
+			"name": "sudo-run/native.txt",
+			"sha256": "c5f1e4c4f3d9b9a5767d13c8d9a6ab3ef7e2afaed88b1350ce3ebb66dc72820d"
+		},
+		{
+			"name": "sudo-run/check-src.txt",
+			"sha256": "fdc0ad1aa2dde0f820dce909df3cb9f62eac1169ac0f42a16996e0e128b018f1"
+		}
+	],
+	"agree": {
+		"differ": []
+	},
+	"tallies": {
+		"native": {
+			"PASS": 2,
+			"FAIL": 0,
+			"SKIP": 1,
+			"ERROR": 0,
+			"TIMEOUT": 0,
+			"LOST": 0
+		},
+		"gmux": {
+			"PASS": 2,
+			"FAIL": 0,
+			"SKIP": 1,
+			"ERROR": 0,
+			"TIMEOUT": 0,
+			"LOST": 0
+		}
+	},
+	"notes": "check.sh over sudo's src check recipes, one status per program run and per harness case; machine run twice, no flips. PAM: no check in this group needs a PAM module (test26 parses pam_* Defaults and passes without PAM). Native make check: rc 0, every program line 0 errors. Rerun 12-22 on the final build (rig build/kernel: katybug 0a3e2828, inputs ef8ca788; node v26.10.0 on paisley-park, one run per form): the statuses are the same as this record's. The native side is the run recorded here (not rerun). Per-test statuses of the three check groups are identical to the earlier run's (163 tests: native 160 PASS, machine 160 PASS; agree on 161 of 163, the two differing units are fnm_test and mktemp_test)."
+}

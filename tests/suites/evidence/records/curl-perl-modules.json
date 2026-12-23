@@ -1,0 +1,51 @@
+{
+	"case": "curl-perl-modules",
+	"fixture": "curl",
+	"status": "correctness-only",
+	"partial": true,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "system perl in gmux-census (Debian/Ubuntu perl), curl-openssl tree tests/ on -I.",
+		"gmux": "perl 5.40.0 (census round 82) in one machine under node, PERL5LIB=/usr/lib/perl5, the curl-8.10.1 tests tree staged from the tarball"
+	},
+	"commands": {
+		"machine": "bash gen-config.sh mods cases.txt 4096 600; cp mods-mac.sh mods.sh; REPO=$PWD node --no-warnings suite.ts mods.json",
+		"native": "docker run --rm --user \"$(id -u):$(id -g)\" --memory 8g --cpus 8 -e HOME=/tmp -v $R:/rig/repo:ro -v $R/census:/rig/census gmux-census bash /rig/repo/native-mods.sh (job-C.sh; script native-mods.sh)"
+	},
+	"inputs": [
+		{
+			"name": "mods.sh (module and perl -c checks; mods.sh)",
+			"sha256": null,
+			"note": "not hashed; the check list is in the file"
+		},
+		{
+			"name": "census round 82 perl (plain)",
+			"sha256": "44b6caa362261ec0dc951233533d707316717b0eb369084476e4f3f7e1a3324a"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, Ubuntu kernel 6.8.0-151-generic, node v26.10.0, gmux-census image 637f6d7fd9b8",
+		"node": "v26.10.0",
+		"module_sha256": "44b6caa362261ec0dc951233533d707316717b0eb369084476e4f3f7e1a3324a",
+		"manifest_inputs": null,
+		"note": "perl plain sha; manifest_inputs not read (see local-https)"
+	},
+	"tallies": {
+		"native": {
+			"OK": 40,
+			"FAIL": 0,
+			"SKIP": 0
+		},
+		"gmux": {
+			"OK": 40,
+			"FAIL": 0,
+			"SKIP": 0
+		}
+	},
+	"agree": {
+		"differ": []
+	},
+	"notes": "40 items: 34 modules (`use X`, the 20 core modules and the 14 curl test .pm files) and 6 `perl -c` checks on runtests.pl, http-server.pl, secureserver.pl, http2-server.pl, sshserver.pl and ftpserver.pl. All 40 load and check in the machine and natively. Not in the list: threads (C20: perl built without usethreads, not re-checked here). Two earlier machine runs failed before any module ran: at 1024 pages the guest panicked while unpacking the initramfs (page allocation failure, order 11; the module run's own page count is too small), and the first 4096-page run had no http2-server.pl, sshserver.pl or ftpserver.pl in the staged tree (the three files were added from the curl-8.10.1 tarball and the config lists them). Both are staging or config causes, not perl. No timing claim."
+}

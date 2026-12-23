@@ -1,0 +1,20 @@
+{
+	"case": "busybox-testsuite",
+	"fixture": "busybox",
+	"status": "blocked",
+	"partial": true,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "not run",
+		"gmux": "not run"
+	},
+	"commands": {},
+	"inputs": [],
+	"outputs": [],
+	"log": "not started: part 1 (coreutils) used the item. Harness read only: testsuite/runtest finds applets through $bindir/busybox and $bindir/.config, and prints PASS, FAIL, SKIPPED or UNTESTED per test",
+	"blocker": "the BusyBox testsuite has no native or machine run yet",
+	"owner": "the coreutils lane continuation (a fresh agent on the results file Continue section)",
+	"notes": "Read steps only, see the results file Continue."
+}

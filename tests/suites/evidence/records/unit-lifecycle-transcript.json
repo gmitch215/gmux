@@ -1,0 +1,93 @@
+{
+	"case": "unit-lifecycle-transcript",
+	"fixture": "systemd",
+	"status": "correctness-only",
+	"partial": true,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "systemd 262 built from the v262 tarball with the census options and no cross file (static glibc, Debian bookworm, docker/systemd-native.Dockerfile), PID 1 of a container with --memory 2g --cpus 2 --cgroupns=private --security-opt writable-cgroups=true --tmpfs /run --tmpfs /tmp; no --privileged, no host mount, no host device. Two runs (n3 with --cap-add SYS_ADMIN added, n4 without).",
+		"gmux": "a machine under node on paisley-park, PAGES=1200, the final build/kernel (patch series through 0062), rdinit=/usr/lib/systemd/systemd; PID 1, systemctl, journalctl and systemd-journald are the census build of the same tarball, with a systemd patch on journald (the journald-patched systemd stage); one run"
+	},
+	"commands": {
+		"census": "ssh paisley-park 'cd ~/gmux-rig/t2/f4a && bash ~/gmux-rig/bin/sweep.sh heavy the first record -- bash sdrun.sh <name>' with the systemd census script and a repo copy under ~/gmux-rig/t2/repo--the first record; the programs land in ~/gmux-rig/t2/f4a/out81 and are staged with scripts/wasm/instrument.sh (a .fuel.wasm beside each)",
+		"both": "SD_TGZ=<v262.tar.gz> SD_SRC=<its unpacked tree> SD_STAGE=<stage dir> GMUX_BUILD=<build with kernel/ from a series that has 0046> NATIVE_HOST=paisley-park tests/suites/systemd.sh",
+		"readout": "bun tests/suites/systemd-diff.ts native.txt gmux.txt",
+		"gmux": "GMUX_BUILD=<rig>/build RAW=<log> SECONDS=300 node --no-warnings --experimental-strip-types tests/suites/systemd-gmux.ts <stage-sd> <systemd-262 tree> > m2.txt; node tests/suites/systemd-diff.ts native.txt m2.txt",
+		"native": "the earlier native transcript (native transcript), systemd 262 as PID 1 in a container; not rerun"
+	},
+	"inputs": [
+		{
+			"name": "systemd.wasm (PID 1, the systemd patch stage-sd)",
+			"sha256": "adb2ea512985e244ca243c3d217638482cbbd891e0eaa58c99d5bf2c70f7e80c"
+		},
+		{
+			"name": "systemctl.wasm (standalone link)",
+			"sha256": "eb9f9af20749b8d5a94b3d8ee812e35d52b9702df7aeb03fa1f86e624ce577b9"
+		},
+		{
+			"name": "journalctl.wasm (standalone link)",
+			"sha256": "885b2427fbe2032795a540573585a1d23dad79618da6d32af1562e9ffe207419"
+		},
+		{
+			"name": "systemd-journald.wasm (standalone link with the systemd patch)",
+			"sha256": "87b2f1b7ebf5ac2ba5a11f5d7ba0f4a10ff9f338be7cbfc02393dd75258bf9bf"
+		},
+		{
+			"name": "build/kernel/vmlinux.wasm",
+			"sha256": "82fe7e9d3ec07b9c77b68046d59237cfc26cae8ac5242fe9c8c304939f6f80f7"
+		},
+		{
+			"name": "build/kernel/initramfs.bin (base the fixture is appended to)",
+			"sha256": "80d3f93625cbb6f276867ad13bf1eabc2bf9bb0b8db91a8e2258dae662a81bd1"
+		},
+		{
+			"name": "build/kernel/manifest.json",
+			"sha256": "496ab0f8764c637ecd5d4ce564685ffdec11990192b36118bedde69193c898a6"
+		},
+		{
+			"name": "build/kernel/katybug.wasm",
+			"sha256": "0a3e28282f939aa7baf33bab44f48b2533bde3528c381c45f53020d52399f411"
+		},
+		{
+			"name": "tests/suites/systemd/fx/transcript.sh",
+			"sha256": "8aaab8f59f6048112caeb845efdc8c0ed65426df242bab5f41ce673c404fa834"
+		},
+		{
+			"name": "tests/suites/systemd/units/fx-transcript.service",
+			"sha256": "c111dc162ac13866d2f852705b50a77c357591d089eb9d6c326443a97b277b60"
+		}
+	],
+	"outputs": [
+		{
+			"name": "native transcript (native, the earlier run)",
+			"sha256": "3ac499adf2b70c0109e193f60540f4bbcd34d3c855980443671cc8aec59d1fec"
+		},
+		{
+			"name": "machine transcript on the final build (machine, final build)",
+			"sha256": "af14aaa326a090e59b55410ccc5e4507c1c17c0073904e548f2cd79aee08ce43"
+		}
+	],
+	"environment": {
+		"host": "native: paisley-park (Docker 29.5.2, cgroup v2); gmux: paisley-park, node v26.10.0",
+		"node": "v26.10.0",
+		"module_sha256": "0a3e28282f939aa7baf33bab44f48b2533bde3528c381c45f53020d52399f411",
+		"manifest_inputs": "ef8ca7882907d3de7bf8f6fa43e4d68eb7cd425aa007da89540ff5b8edbaa6ae",
+		"note": "module_sha256 is build/kernel/katybug.wasm; PID 1 is the census systemd (b442b4eb in the first record, adb2ea51 in the the systemd patch stage). Console-driven walls are virtual machine time and are not a result."
+	},
+	"tallies": {
+		"native": {
+			"steps": 9,
+			"equal": 9
+		},
+		"gmux": {
+			"steps": 9,
+			"equal": 9
+		}
+	},
+	"agree": {
+		"differ": []
+	},
+	"notes": "9 steps, 9 equal under systemd-diff.ts, one machine run on the final build against the earlier native transcript (an earlier run measured the same 9 of 9 on a kernel stage before the final one). The record before this one (the first record, an earlier kernel stage) had 1 of 9: journald exited at start on a ramfs posix_fallocate. Since then patches 0052 (fallocate on ramfs), 0053, 0055, 0057, 0058, 0059 and 0060 (pids and memory controllers) landed, with a journald patch in the the systemd patch stage and a Wants=/After= ordering of the transcript unit after journald . The same final build run on the the first record stage (journald without that patch) gives 2 of 9: journald still exits, and the status step now matches natively because the controllers print Tasks and Memory. Native one run (the first record ran two with identical normalized text); machine one run on this build (an earlier run one, the first record two). Partial: only the unit lifecycle transcript, with no namespace, cgroup-limit or controller directives, no PAM, no systemd test suite, and the transcript runs as a unit, not at a login. No timing claim."
+}

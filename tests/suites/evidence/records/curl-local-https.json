@@ -1,0 +1,65 @@
+{
+	"case": "curl-local-https",
+	"fixture": "curl",
+	"status": "correctness-only",
+	"partial": true,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "curl 8.10.1 + OpenSSL 3.3.2 + nghttp2 1.64.0 (lib) + stunnel 5.75, census tarballs, gcc 9.4, gmux-census container (native.sh, the native run out-openssl)",
+		"gmux": "census round 82 wasm32 programs (curl with nghttp2, perl 5.40.0, stunnel, sws, sockfilt, disabled, socksd) in one machine under node, runtests.pl -a over the same 31 cases, 4096 pages"
+	},
+	"commands": {
+		"list": "cases.txt (31 numbers, the HTTPS subset of the earlier list); sha256 00e0c1059868a5a5ae469282515bfc2b5e95b3be3ddb84a047396848e5e9d8da",
+		"native": "ENVS=\"-e TLS=openssl -e LIST=/rig/repo/cases.txt\" bash launch2.sh n82 /rig/repo/native.sh",
+		"gmux": "bash gen-config.sh m1 cases.txt 4096 1500; REPO=$PWD node --no-warnings suite.ts m1.json (m2 the same)",
+		"tally": "perl tally.pl native=<runtests.out> machine1=<m1.log> machine2=<m2.log>"
+	},
+	"inputs": [
+		{
+			"name": "cases.txt (31 HTTPS case numbers)",
+			"sha256": "00e0c1059868a5a5ae469282515bfc2b5e95b3be3ddb84a047396848e5e9d8da"
+		},
+		{
+			"name": "census round 82 curl (wasm, plain, prep manifest key)",
+			"sha256": "bc3f6669bfc9ace35aee9708ec95fd4ca833cb1759aaac59fa520557f0febbd0"
+		},
+		{
+			"name": "census round 82 perl (plain)",
+			"sha256": "44b6caa362261ec0dc951233533d707316717b0eb369084476e4f3f7e1a3324a"
+		},
+		{
+			"name": "census round 82 stunnel (plain; evacuated module key 5584964319a6a6dbd010655bce6118153671df3723b402ef591bdcaac66e5aef)",
+			"sha256": "5584964319a6a6dbd010655bce6118153671df3723b402ef591bdcaac66e5aef"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, Ubuntu kernel 6.8.0-151-generic, node v26.10.0, gmux-census image 637f6d7fd9b8",
+		"node": "v26.10.0",
+		"module_sha256": "bc3f6669bfc9ace35aee9708ec95fd4ca833cb1759aaac59fa520557f0febbd0",
+		"manifest_inputs": null,
+		"note": "manifest_inputs not read: the round 82 stage was built from the rig's kernel copy in the curl lane and its build/kernel manifest hash is not recorded in this item"
+	},
+	"tallies": {
+		"native": {
+			"OK": 31,
+			"FAIL": 0,
+			"SKIP": 0
+		},
+		"gmux-m1": {
+			"OK": 31,
+			"FAIL": 0,
+			"SKIP": 0
+		},
+		"gmux-m2": {
+			"OK": 31,
+			"FAIL": 0,
+			"SKIP": 0
+		}
+	},
+	"agree": {
+		"differ": []
+	},
+	"notes": "The 31 HTTPS cases pass in the machine and natively, the same set, with no flips across the two machine runs. Stage files: the round 82 stage lacked curl/tests/data/test1 (restored from the curl-8.10.1 tarball, sha256 6658b57be39d5a8c3f7a1e48f9ffbb3eb59196b3d0224c94e594adc382c1707d); this file is an input to the local suite and the machine run used it. Native: one run (the curl lane). Machine: two runs (m1, m2) on the same stage. No timing claim."
+}

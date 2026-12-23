@@ -1,0 +1,149 @@
+{
+	"case": "shell-suite-tmpfs",
+	"fixture": "coreutils",
+	"status": "not-passing",
+	"partial": false,
+	"arm": "katybug",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "alpine:3.20 container on paisley-park, --memory 2g --cpus 2 --read-only, whole suite (516 tests), 2 samples, tree with arch (K40 cu2 rebuild)",
+		"gmux": "coreutils-gmux.ts under node on paisley-park, PAGES=1200, TEST_TIMEOUT=120, whole suite once (f1) on a stage whose initramfs carries rcS with a tmpfs on /dev/shm; the 190 names of the earlier sweep plus 14 more twice (g1, g2) on build/kernel"
+	},
+	"commands": {
+		"native": "native.sh <tag> (docker run as tests/suites/coreutils.sh does, tree from the coreutils lane cu.tar.gz)",
+		"gmux": "CU_LOG=1 GMUX_BUILD=<stage> gmux.sh f1 - ; CU_LOG=1 gmux.sh g1 list.txt (and g2)",
+		"readout": "node --no-warnings --experimental-strip-types readout.ts native-n1.txt gmux-f1.txt"
+	},
+	"inputs": [
+		{
+			"name": "build/kernel/katybug.wasm",
+			"sha256": "3929bf869ffb86beb1e9c78d2d13f5059a337f4363fb84314452026fe3eea071"
+		},
+		{
+			"name": "stage kernel/initramfs.bin (build/kernel with rcS appended)",
+			"sha256": "c331a5cbc2bd48226fbc1d21b0152dc64e0d716f36f52c056b7c284b5c8faae6"
+		},
+		{
+			"name": "build/kernel/initramfs.bin",
+			"sha256": "4a0083516922f42b920dca70a3cafdedf54d401dcef37ed10728119465ac21c2"
+		},
+		{
+			"name": "src/rootfs/etc/init.d/rcS",
+			"sha256": "782fb0867fc41e4476a4ac2c5f4a21ec4217af619dd5451ad1be521065ac32d3"
+		},
+		{
+			"name": "cu.tar.gz (arch tree, 516 tests, 106 links)",
+			"sha256": "f30800f205246eb1bd3800c85f58816735af9e06a77afc689ee8a0647f113934"
+		},
+		{
+			"name": "bash",
+			"sha256": "924be6408e6ad3f4ceaea342533276f85f8882f3458f3d02c53f01aaaff7017e"
+		},
+		{
+			"name": "tests/suites/coreutils-gmux.ts",
+			"sha256": "b5f91cbacd99b32629674d33f5185ff1adbac465913a4e6a8b5f6747c89bd073"
+		},
+		{
+			"name": "tests/suites/coreutils-test.sh",
+			"sha256": "784222207ae5d70cbd156830f4229a009b24c97193eb7df914f834931bbb084b"
+		},
+		{
+			"name": "f2-names.txt",
+			"sha256": "81769a7a6dbfc8ff525a22dabc0b787d99d42307c1b8680eb01d3000dc847995"
+		}
+	],
+	"outputs": [
+		{
+			"name": "out/native-n1.txt",
+			"sha256": "de79f1f498ed8f2088e63bba9ce73922e97136c7ce9acab0c7b68abbb2281b1b"
+		},
+		{
+			"name": "out/native-n2.txt",
+			"sha256": "9b2a58ab1935f2191f88ba1b861101a5b5a8e57263e4ed32837ddbe31ead7724"
+		},
+		{
+			"name": "out/gmux-f1.txt",
+			"sha256": "1fd0ddcab3ed566ce670fc8c2fc00dbe394a06087ae5a91c26d02ea6a009c1ea"
+		},
+		{
+			"name": "out/gmux-g1.txt",
+			"sha256": "b9c6507dce7132b85178e6a90cf7d6a5e79ec03379f56721688818cb189ac716"
+		},
+		{
+			"name": "out/gmux-g2.txt",
+			"sha256": "8e898a4efb602aea556ec56c5500734f054b9103ca4969b181f0af40fe0be46a"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, Ubuntu 24.04, not quiet (load 5 to 9 during the runs)",
+		"node": "v26.10.0",
+		"module_sha256": "3929bf869ffb86beb1e9c78d2d13f5059a337f4363fb84314452026fe3eea071",
+		"manifest_inputs": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d",
+		"note": "build/kernel as an earlier staging restaged it (patches 0001-0045); not restaged since 0046 and 0047 landed"
+	},
+	"tallies": {
+		"native-1": {
+			"PASS": 361,
+			"FAIL": 93,
+			"SKIP": 47,
+			"ERROR": 15,
+			"TIMEOUT": 0,
+			"LOST": 0
+		},
+		"native-2": {
+			"PASS": 361,
+			"FAIL": 94,
+			"SKIP": 46,
+			"ERROR": 15,
+			"TIMEOUT": 0,
+			"LOST": 0
+		},
+		"gmux-whole": {
+			"PASS": 353,
+			"FAIL": 91,
+			"SKIP": 52,
+			"ERROR": 13,
+			"TIMEOUT": 7,
+			"LOST": 0
+		},
+		"gmux-list-1": {
+			"PASS": 14,
+			"FAIL": 90,
+			"SKIP": 66,
+			"ERROR": 13,
+			"TIMEOUT": 7,
+			"LOST": 0
+		},
+		"gmux-list-2": {
+			"PASS": 14,
+			"FAIL": 89,
+			"SKIP": 66,
+			"ERROR": 13,
+			"TIMEOUT": 8,
+			"LOST": 0
+		}
+	},
+	"agree": {
+		"differ": [
+			"tests/cp/existing-perm-race.sh",
+			"tests/cp/file-perm-race.sh",
+			"tests/cp/perm.sh",
+			"tests/dd/sparse.sh",
+			"tests/dd/stats.sh",
+			"tests/df/no-mtab-status.sh",
+			"tests/df/skip-duplicates.sh",
+			"tests/df/total-verify.sh",
+			"tests/ls/readdir-mountpoint-inode.sh",
+			"tests/ls/root-rel-symlink-color.sh",
+			"tests/misc/tee.sh",
+			"tests/misc/yes.sh",
+			"tests/sort/sort-compress-hang.sh",
+			"tests/sort/sort-compress-proc.sh",
+			"tests/sort/sort-compress.sh",
+			"tests/tail/tail-sysfs.sh",
+			"tests/touch/not-owner.sh"
+		]
+	},
+	"notes": "Counts only; no wall is claimed. gmux-whole is one run on the stage with the tmpfs. 9 tests are below native: cp/perm, sort/sort-compress, sort-compress-proc, sort-compress-hang (memory, K36 K39 K63), dd/sparse (nommu ramfs allocates on truncate), misc/yes (Katybug argv strings capped at 4096 bytes), ls/readdir-mountpoint-inode (ramfs reports 0 blocks), tail/tail-sysfs (no /sys/kernel/profiling), touch/not-owner (the native root is read-only). native vs native: timeout/timeout-group moves SKIP to FAIL. gmux vs gmux on the list: sort/sort-compress-hang moves FAIL to TIMEOUT. Without the stage, build/kernel passes 339 plus arch, see the results file. Rerun 12-22 on the final build (the timing lane, 1,200 pages, whole suite, one run): 516 tests, PASS 360, FAIL 91, SKIP 45, ERROR 14, TIMEOUT 6, LOST 0, against this record's gmux-whole PASS 353, FAIL 91, SKIP 52, ERROR 13, TIMEOUT 7; 10 statuses moved (tail-sysfs, skip-rootfs, readdir-mountpoint-inode, touch/not-owner SKIP to PASS; misc/yes, dd/sparse FAIL to PASS; cp/perm TIMEOUT to PASS; timeout-group, df/total-verify SKIP to FAIL; df/no-mtab-status SKIP to ERROR). The tallies above are the earlier run; the status stays not-passing."
+}

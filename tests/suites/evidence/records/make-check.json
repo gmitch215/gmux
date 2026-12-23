@@ -2,27 +2,35 @@
 	"case": "make-check",
 	"fixture": "coreutils",
 	"status": "not-passing",
-	"partial": false,
+	"partial": true,
+	"arm": "katybug",
 	"reference": "native",
 	"subjects": ["gmux"],
 	"arms": {
-		"native": "alpine:3.20 container on paisley-park, --memory 2g --cpus 2, whole suite (516 tests), 3 samples",
-		"gmux": "coreutils-gmux.ts under node on paisley-park, cpus 10,11, PAGES=1200, whole suite, 3 samples",
-		"mixed": "not run: the wasm32 bash arm needs a timer (and the bash smoke result); not timed in this run"
+		"native": "coreutils 9.x test suite (516 tests) natively in alpine:3.20, the fixture tree and coreutils-test-ms.sh",
+		"gmux": "the same 516 tests in one machine under node on the staged module, PAGES=800 (the deployed shape), taskset on two cpus"
 	},
 	"commands": {
-		"driver": "fixture-run/f2-timed.sh full 3 timed-f2 (sha256 d25aba99...); done marker fixture-run/timed-f2/done",
-		"native": "per sample: docker run in alpine:3.20 with coreutils-test-ms.sh (driver line not re-stated here)",
-		"gmux": "node --no-warnings --experimental-strip-types tests/suites/coreutils-gmux.ts <cu dir> <bash>, PAGES=1200, under taskset (driver line not re-stated here)"
+		"driver": "f2-timed.sh full 3 t1 (manifest timing-t1.md): rounds alternate native and gmux, three rounds",
+		"native": "per sample: docker run in alpine:3.20 with coreutils-test-ms.sh",
+		"gmux": "node --no-warnings --experimental-strip-types tests/suites/coreutils-gmux.ts <cu dir> <bash>, PAGES=800, TEST_TIMEOUT 120, under taskset"
 	},
 	"inputs": [
 		{
-			"name": "build/kernel/katybug.wasm (pre-module-item build, on disk)",
-			"sha256": "3929bf869ffb86beb1e9c78d2d13f5059a337f4363fb84314452026fe3eea071"
+			"name": "build/kernel/katybug.wasm (instrumented, padded; the machine runs it)",
+			"sha256": "0a3e28282f939aa7baf33bab44f48b2533bde3528c381c45f53020d52399f411"
 		},
 		{
-			"name": "manifest.json inputs",
-			"sha256": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d"
+			"name": "raw katybug.wasm (manifest katybug, kb-final)",
+			"sha256": "259c2d4a1e69d2da329eef6646bc2105e763cca912c95056e809521b2fd563be"
+		},
+		{
+			"name": "build/kernel/vmlinux.wasm",
+			"sha256": "82fe7e9d3ec07b9c77b68046d59237cfc26cae8ac5242fe9c8c304939f6f80f7"
+		},
+		{
+			"name": "build/kernel/manifest.json inputs",
+			"sha256": "ef8ca7882907d3de7bf8f6fa43e4d68eb7cd425aa007da89540ff5b8edbaa6ae"
 		},
 		{
 			"name": "fixture-run/tree/cu/tests.txt (516 lines)",
@@ -31,131 +39,116 @@
 		{
 			"name": "alpine:3.20 image id",
 			"sha256": "d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
-		},
-		{
-			"name": "fixture-run/f2-timed.sh",
-			"sha256": "d25aba99898ad47d701fa5909c9a6256967e97e54394ea5db99d1521c3f14580"
-		},
-		{
-			"name": "fixture-run/coreutils-test-ms.sh",
-			"sha256": "64504abba1143b90cc90d7d5769a3018eb8c8cda26e55ed1a68420a0d5f0aa47"
-		},
-		{
-			"name": "tests/suites/coreutils-gmux.ts",
-			"sha256": "b5f91cbacd99b32629674d33f5185ff1adbac465913a4e6a8b5f6747c89bd073"
 		}
 	],
 	"outputs": [
 		{
-			"name": "timed-f2/native-1.out",
-			"sha256": "704f609741b4d4c6e8ba233065e2246eba2b9bd9bc3792ab9673b1e88fdcdb9c"
-		},
-		{
-			"name": "timed-f2/native-2.out",
-			"sha256": "0205a58194e16b4c4c169bfa5008124baa8eac4fe23bf5dcb8aea096e0163017"
-		},
-		{
-			"name": "timed-f2/native-3.out",
-			"sha256": "f9dff475bfffc40ba0139abbeb77d42df9679cc07297802da017436302ab7f10"
-		},
-		{
-			"name": "timed-f2/gmux-1.out",
-			"sha256": "9b26e7cadb6f1f86322fb7885c32cc5efdc55509a2666facd7d4e98d86752d92"
-		},
-		{
-			"name": "timed-f2/gmux-2.out",
-			"sha256": "aa145c1a0b2f8a03e4adc0f47844e6a1be9b8e44a2ebfdafdb6bbeae61b2d61e"
-		},
-		{
-			"name": "timed-f2/gmux-3.out",
-			"sha256": "870bfeb771ec706f21e2446112a0ec27b0cdcef4150b1785a7c708f78be4e76b"
+			"name": "per-test status lists",
+			"sha256": null,
+			"note": "t1/{native,gmux}-N.status; not hashed"
 		}
 	],
 	"environment": {
-		"host": "paisley-park, Ubuntu kernel 6.8.0-138-generic",
-		"cpus": "10,11 for every timed sample",
+		"host": "paisley-park, Ubuntu 24.04, node v26.10.0 (V8 14.6.202.34), notifyd present",
 		"node": "v26.10.0",
-		"module_sha256": "3929bf869ffb86beb1e9c78d2d13f5059a337f4363fb84314452026fe3eea071",
-		"manifest_inputs": "7d5cbcb9b587600a1da80bc92e385b4954b7d24fd014a365ef4f4459bcdbab1d",
-		"native_coreutils": "built inside the image from the run 6 fixture tree; version not recorded in this run"
+		"module_sha256": "0a3e28282f939aa7baf33bab44f48b2533bde3528c381c45f53020d52399f411",
+		"manifest_inputs": "ef8ca7882907d3de7bf8f6fa43e4d68eb7cd425aa007da89540ff5b8edbaa6ae",
+		"note": "the 800-page coreutils build build: coreutils at 800 pages passes 351 in the 800-page coreutils build, tests/ls/hyperlink.sh a known loss; the timed samples here pass 348 to 351"
 	},
 	"tallies": {
 		"native-1": {
-			"PASS": 361,
-			"FAIL": 94,
-			"SKIP": 46,
 			"ERROR": 15,
-			"TIMEOUT": 0,
-			"LOST": 0
+			"FAIL": 94,
+			"PASS": 361,
+			"SKIP": 46
 		},
 		"native-2": {
-			"PASS": 361,
-			"FAIL": 94,
-			"SKIP": 46,
 			"ERROR": 15,
-			"TIMEOUT": 0,
-			"LOST": 0
+			"FAIL": 94,
+			"PASS": 361,
+			"SKIP": 46
 		},
 		"native-3": {
-			"PASS": 361,
-			"FAIL": 94,
-			"SKIP": 46,
 			"ERROR": 15,
-			"TIMEOUT": 0,
-			"LOST": 0
+			"FAIL": 94,
+			"PASS": 361,
+			"SKIP": 46
 		},
 		"gmux-1": {
-			"PASS": 339,
-			"FAIL": 91,
-			"SKIP": 66,
-			"ERROR": 13,
-			"TIMEOUT": 7,
-			"LOST": 0
+			"ERROR": 14,
+			"FAIL": 93,
+			"PASS": 348,
+			"SKIP": 48,
+			"TIMEOUT": 13
 		},
 		"gmux-2": {
-			"PASS": 339,
-			"FAIL": 91,
-			"SKIP": 64,
-			"ERROR": 13,
-			"TIMEOUT": 8,
-			"LOST": 1
+			"ERROR": 14,
+			"FAIL": 92,
+			"PASS": 352,
+			"SKIP": 45,
+			"TIMEOUT": 13
 		},
 		"gmux-3": {
-			"PASS": 339,
-			"FAIL": 90,
-			"SKIP": 66,
-			"ERROR": 13,
-			"TIMEOUT": 8,
-			"LOST": 0
+			"ERROR": 14,
+			"FAIL": 94,
+			"PASS": 348,
+			"SKIP": 46,
+			"TIMEOUT": 14
 		}
 	},
 	"agree": {
 		"per_sample_differ": {
-			"1": 33,
-			"2": 32,
-			"3": 33
+			"1": 23,
+			"2": 18,
+			"3": 22
 		},
-		"names": "records/f2-names.txt (sections per sample, flips, and the FAIL-in-all-three list)",
-		"gmux_pass_set_identical_across_samples": true
+		"differ": [
+			"tests/cp/existing-perm-race.sh",
+			"tests/cp/file-perm-race.sh",
+			"tests/cp/same-file.sh",
+			"tests/dd/stats.sh",
+			"tests/df/skip-duplicates.sh",
+			"tests/df/skip-rootfs.sh",
+			"tests/factor/factor-parallel.sh",
+			"tests/head/head-write-error.sh",
+			"tests/ls/abmon-align.sh",
+			"tests/ls/hyperlink.sh",
+			"tests/ls/readdir-mountpoint-inode.sh",
+			"tests/ls/root-rel-symlink-color.sh",
+			"tests/misc/arch.sh",
+			"tests/misc/tee.sh",
+			"tests/mv/part-symlink.sh",
+			"tests/od/od-endian.sh",
+			"tests/rm/hash.sh",
+			"tests/rm/i-1.sh",
+			"tests/rm/i-never.sh",
+			"tests/sort/sort-compress-hang.sh",
+			"tests/sort/sort-compress-proc.sh",
+			"tests/sort/sort-compress.sh"
+		]
 	},
 	"wall_s": {
-		"native": [187.683, 188.287, 128.842],
-		"gmux": [1372.745, 1478.646, 1480.319]
+		"native": [176.757, 119.777, 119.26],
+		"gmux": [2007.889, 2002.937, 2121.07]
 	},
-	"quiet": [1.35, 2.05, 3.07],
-	"quiet_by_arm": {
-		"native": [1.21, 1.04, 2],
-		"gmux": [1.35, 2.05, 3.07]
+	"quiet": [1.16, 1.05, 1.08],
+	"load": {
+		"native": [3.58, 3.9, 3.885],
+		"gmux": [4.005, 3.9450000000000003, 3.9899999999999998]
 	},
-	"body_time": {
-		"note": "sum of per-test ms; gmux from the .times files, native from the ms lines of the .out files; gmux sums cover 509 of 516 tests on sample 1, and the rest of the wall is outside the timers",
-		"gmux_sum_over_pass_s": [394.8, 399.2, 400.6],
-		"native_sum_over_pass_s": [34.4, 34.2, 34.3],
-		"common_pass_tests": 338,
-		"common_pass_ratio_median": 20.772
+	"files": [
+		"timing sweep sample native-1.wall",
+		"timing sweep sample gmux-1.wall",
+		"timing sweep sample native-2.wall",
+		"timing sweep sample gmux-2.wall",
+		"timing sweep sample native-3.wall",
+		"timing sweep sample gmux-3.wall"
+	],
+	"r": {
+		"gmux": {
+			"median": 16.722217120148276
+		}
 	},
-	"shell_share": "not measured: the block-counting arm was not run (no scratch module built, budget)",
-	"log": "paisley-park fixture-run/timed-f2/ (archived with the other run 6 fixture logs; see the results file)",
-	"notes": "Timed on the module that was on disk before the module item landed. Its walls say nothing about the shipped module. The gmux arm fails its check on every sample (509, 507, 508 of 516 counting the suite's own lines) and the native arm passes 516 of 516. Test count is 516 (the spec said 497). Lines not counted by the driver's regex (TIMEOUT, LOST) are counted here. The wall ratio includes roughly 860 to 960 s of gmux wall outside the per-test timers; that part is not yet explained.",
-	"arm": "katybug"
+	"log": "t1/",
+	"notes": "Timed 2026-12-22 on the final module (build/kernel katybug 0a3e2828, inputs ef8ca788). The sample's check is the manifest's line count (516 of 516 result lines), not a pass count; the tallies above are counted from the status lists. Native round 1 took 176.8 s against 119 to 120 s in rounds 2 and 3 (another job on the box). The gmux arm's wall is 2,000 to 2,120 s, nearly all of it in the machine (the per-test timers of 516 tests plus 14 TIMEOUTs at 120 s). Every quiet reading is above 0.5 and is a label. Shell share in the driver: unmeasured (no instrument in this sweep)."
 }

@@ -1,0 +1,68 @@
+{
+	"case": "curl-h2-cases",
+	"fixture": "curl",
+	"status": "correctness-only",
+	"partial": true,
+	"arm": "census-wasm32",
+	"reference": "native",
+	"subjects": ["gmux"],
+	"arms": {
+		"native": "curl 8.10.1 + OpenSSL 3.3.2 + nghttp2 1.64.0 + nghttpx 1.64.0 (clang 18, libev 4.33, c-ares 1.34.5) + stunnel 5.75, census tarballs, gmux-census:cxx container (native.sh); a second curl built with --enable-debug for the six cases that need it",
+		"gmux": "census wasm32 programs in one machine under node: curl (plain, and a --enable-debug build for the six Debug cases), perl 5.40.0, nghttpx 1.64.0 (C++20, libc++ with wasm exceptions, evacuated so its worker can fork), stunnel, sws, sockfilt, disabled, the three libtests; runtests.pl -a over the 17 cases, 4096 pages"
+	},
+	"commands": {
+		"list": "h2-cases.txt (17 numbers: 358 359 438 471 1700 1701 1702 1704 1800 1801 2400 2401 2402 2403 2404 2405 2406); sha256 1340528424e36c7aafaadb4246828d9c65ecc3c6704378fe1cf2180e74e57dcb; dbg-cases.txt (358 359 438 2400 2401 2406) sha256 9000a1a33a330e48ba096e7dc7885a226fc3e5cb88d921f94545327eb631622c",
+		"native": "ENVS=\"-e TLS=openssl -e LIST=/rig/repo/CXX-1/h2-cases.txt -e OUTDIR=/rig/census/native/out-h2b -e NGHTTPX=/rig/census/native/prefix/bin/nghttpx\" bash CXX-1/run.sh h2-native bash /rig/repo/CXX-1/native.sh; debug curl: ENVS=\"-e DEBUG=1 -e TLS=openssl -e LIST=/rig/repo/CXX-3/dbg-cases.txt -e OUTDIR=/rig/census/native/out-h2dbg\" bash CXX-3/run.sh native-dbg bash /rig/repo/CXX-3/native.sh",
+		"gmux": "ENVS=\"-e ROUND=c7 -e ONLY=cxx ...\" census C++ region and relink (CXX-3/relink.sh), then bash prep.sh prep nghttpxe=census/outc7/nghttpx.wasm:evac (4,134 s); curl-debug: ENVS=\"-e ROUND=c10 -e ONLY=curldbg -e REUSE=/rig/census/tree/bcxx\" bash CXX-3/run.sh region-dbg bash /rig/repo/CXX-3/region.sh; NGH=nghttpxe bash CXX-3/gen-h2.sh h2e 4096 1500 (plain curl, 17 cases) and NGH=nghttpxe CURLP=curl-debug/src/curl CURLN=curldbg bash CXX-3/gen-h2.sh h2d 4096 900 $PWD/CXX-3/dbg-cases.txt; REPO=$PWD node --no-warnings suite.ts h2e.json (and h2d.json)",
+		"tally": "perl tally.pl native=census/native/out-h2b/runtests.out machine=h2e.log; the same with out-h2dbg and h2d.log"
+	},
+	"inputs": [
+		{
+			"name": "h2-cases.txt (17 HTTP/2 case numbers)",
+			"sha256": "1340528424e36c7aafaadb4246828d9c65ecc3c6704378fe1cf2180e74e57dcb"
+		},
+		{
+			"name": "dbg-cases.txt (the six Debug cases)",
+			"sha256": "9000a1a33a330e48ba096e7dc7885a226fc3e5cb88d921f94545327eb631622c"
+		},
+		{
+			"name": "nghttpx 1.64.0 wasm (plain module; the host runs its evacuated build under this key)",
+			"sha256": "b0b5ca4cbf0321c5fc1018c1956630572bbb067d146e8244f54208a681f8171e"
+		},
+		{
+			"name": "curl 8.10.1 wasm built with --enable-debug (plain)",
+			"sha256": "613f35c3d67f250879e1e7b137317674f7f4587c5e35976818086572b6faafe7"
+		},
+		{
+			"name": "census round 82 curl (wasm, plain, prep manifest key)",
+			"sha256": "bc3f6669bfc9ace35aee9708ec95fd4ca833cb1759aaac59fa520557f0febbd0"
+		},
+		{
+			"name": "tests/data/DISABLED cut to the staged cases (1801 only)",
+			"sha256": "f08ac103705f8db62c7dbf2cbef315601b11b9bb054b483babb27646fa3e9d43"
+		}
+	],
+	"environment": {
+		"host": "paisley-park, node v26.10.0, gmux-census:cxx image, load about 5 (notifyd holds a core)",
+		"node": "v26.10.0",
+		"module_sha256": "b0b5ca4cbf0321c5fc1018c1956630572bbb067d146e8244f54208a681f8171e",
+		"manifest_inputs": "1cd9a67771bf4b01bb63f346bff31b9d469caebd41dd4e55d6425cafc08bc785",
+		"note": "the kernel is the 11-28 stage (manifest inputs above, not the tree's current patch set); the router modules were rebuilt from the tree's sources"
+	},
+	"tallies": {
+		"native": {
+			"OK": 16,
+			"FAIL": 0,
+			"SKIP": 1
+		},
+		"gmux": {
+			"OK": 16,
+			"FAIL": 0,
+			"SKIP": 1
+		}
+	},
+	"agree": {
+		"differ": []
+	},
+	"notes": "Tallies are the two runs per arm joined (plain curl 10 OK, 7 SKIP, then debug curl 6 OK on the six cases it adds). 17 cases, 16 run and agree: 10 pass on both arms with the plain curl, and the six Debug cases (358 359 438 2400 2401 2406, skipped by the plain curl on both arms) pass on both arms with a --enable-debug curl. Case 1801 is skipped on both arms as listed in DISABLED (it fails on the machine when DISABLED is not staged: its expected HTTP2-Settings differs from nghttp2 1.64's, the reason upstream disables it). The staged DISABLED is the upstream file cut to 1801, since runtests refuses a listed case with no data file. One machine run per list, one native run per list. No timing claim."
+}
