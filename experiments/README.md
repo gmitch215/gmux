@@ -141,6 +141,21 @@ Objects of one class share isolates: one each up to 8 lanes, 204 isolates for 25
 - `boot/scripts/deployed-suite.ts` and `boot/src/programs.ts`: the deployed suite's probe list (`softirq`,
   `zerodata`, `mmleak`, `flat`) and the 26-program stage.
 
+## Scripts Added in Existing Folders (Dec. 22)
+
+- `aot-oracle/scripts/flift.ts`: the function-shaped lifter. It lifts a whole program as C functions with
+  multi-value results, exact unwinding, shared pieces, jump tables and identity window access, and `--plan`
+  prints the register sets each function needs. `lift.ts` gained `--cap` (a limit of 10,000 IR ops on one
+  emitted function, so a wasm compile stays under 8 GiB) and `--parts` (a table written as several translation
+  units); `region-wasm.ts` times a file-backed SQLite workload beside the CTE; `regs-check.sh` lifts the
+  pthreads guest whole; `emit.ts` carries the `kb_cpu` offsets past the load and store caches.
+- `string-kernels/scripts/`: `hash-wasm.ts` and `gzip-wasm.ts` write the one-minute load average after every
+  sample.
+- `write-back/scripts/keeper-node.ts`: runner dumps, resume diffs and forced checkpoints for the keeper rig
+  (the barrier sweep ran through it); `fsync-exact.ts` and the two `.wat` programs read the new counters.
+- `syscall-cost/scripts/cache.ts`: a verify mode that renames, unlinks and chmods the churn paths and counts
+  stale answers and mismatches.
+
 ## Foreign Programs and Interpreters
 
 Katybug runs unmodified x86-64 and AArch64 Linux programs inside the machine by interpreting them.
