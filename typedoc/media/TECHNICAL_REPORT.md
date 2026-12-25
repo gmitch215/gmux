@@ -2035,6 +2035,45 @@ re-read on Nov. 28 [3] give 128 MB per isolate on the Workers limits page (JavaS
 allocations), no per-isolate figure on the Durable Objects limits page, 30 s of CPU per event configurable
 to 5 minutes, and 50 subrequests a request on Free.
 
+### Systemd, Fork Cost and Lifted Tables (Dec. 22)
+
+Same host and engine as the previous section: paisley-park, Node v26.10.0 [30] (V8 14.6.202.34 [13]), the same
+program natively on the same box, n = 5 pairs per cell unless marked, and every sample kept. A background process
+held a core, so no quiet reading in any timed row fell below 1.0: every timed row below is "above 0.5 quiet", and none was dropped for it. Kernel patches
+0048, 0049, 0052, 0053 and 0055 to 0062 are added to the series (0048 and 0049 truncate a ramfs file from zero
+without allocating its pages and report ramfs pages to `statfs`; 0052 to 0060 let `fallocate` grow a ramfs file,
+gather its pages into one block for shared and private maps, give a doubly mapped range one VMA, and build the
+pids and memory controllers of cgroup2, which supersedes "no controller" in the 0028 row of the patch table; 0061
+runs a signal handler before restarting the call it interrupted; 0062 hands a process's memory out from the lowest
+free address). The wasm32 Bash patches 0001 to 0006 and the BusyBox patch 0003 are new in the same stretch.
+
+| measurement | figure | instrument |
+| --- | --- | --- |
+| systemd 262 [36] as PID 1: a unit transcript (start, status, stop, oneshot, restart, kill, socket, missing) against a native container | 9 of 9 steps equal (one run per arm); the first run read 1 of 9, all eight differences in the journal section | `tests/suites/systemd.sh`, `systemd-diff.ts` comparing journal sections as sets, native against native 9 of 9 |
+| sudo 1.9.17p2 [37], non-PAM, static sudoers: setuid on the machine | 27 of 28 transcript steps equal in the own-memory form (the difference is `sudo -V`); its checks: native 160 of 163 PASS, machine 160 of 163, 161 of 163 units agree | `tests/suites/sudo.sh`, `sudo-diff.ts` |
+| curl with nghttp2 1.64.0 [38] and nghttpx built from C++20 sources with clang 18 | the machine's HTTP/2 group is 10 of 10 equal to native, a debug curl adds 6 equal on both arms: 16 of 17 cases agree (1,801 are disabled upstream); local HTTPS 31 of 31 | `scripts/census.sh`, curl's `runtests.pl` |
+| C++ program endings (`std::terminate`, `abort`, uncaught, noexcept, a throwing static constructor, `exit` inside `try`) | all equal native; before, `std::terminate` hung the host at 100% CPU | `tests/c/cxx/term.cc`, `static-throw.cc`, clang 18 [16] native control |
+| GNU coreutils 9.5 `make check` at 1,200 pages | 359 PASS, 0 allocation-failure lines (VER-6: 353 PASS, 73 lines); at 800 pages 351 PASS after a cap on Katybug's fork hand-down (311 before; VER-6: 348) | `tests/suites/coreutils-gmux.ts`, native 361 PASS on the same box |
+| a Katybug fork's request for 4,198,400 B | 34,420 refused requests to 0 (a refused pack was dropped from the cache and repacked on every fork; the table is now packed in 63-page chunks) | counter `nommu 4,198,400` lines in the suite log |
+| wasm32 Bash running a script of about 230 external commands (506 forks, 267 execs) | `r` 22.2 (child instance cost) to 6.4 with a pool of child instance and memory pairs, 2.86 after pool sizing by live children; the site configuration (800 pages) reads `script` 1.29 and `real` 0.90 | in-process control, paired ratio over the same Bash binary |
+| the same Bash, `real` script at steady state (8 warm, 12 timed) | 0.96 with a size-class allocator in the wasm build (`cur` 1.43); the allocator's wasm pages are equal to the control's | native x86 Bash 26.5 ms |
+| a bash fork pair at 800 pages | 43 to 44 MiB to 14 to 16 MiB with patch 0062 | `tests/c/maps.c`, smaps |
+| BusyBox `timeout 1 sleep 5` and `wget -T 2` | 1.01 s and 2.01 s (neither fired before) | `tests/c/timeouts.c`, 10 of 10 probes in three modes |
+| host inflate for `gzip -dc` of a 64 MiB file: the stream engages | `r` 0.409 (d8) and 0.431 (pipe-out), 5 of 5 pairs at or under 1.0; the guest inflate (pipe-in) reads 27.15 | `experiments/string-kernels/scripts/gzip-wasm.ts`, native gzip in each pair |
+| the digest family on the host: sha1, sha224, sha256, sha384, sha512, md5, b2sum | 0.717, 0.387, 0.388, 0.815, 0.826, 1.054 and 1.193 | `hash-wasm.ts`, static coreutils 9.5 control in each pair |
+| lifted regions on V8: bash loop, gzip -9, SQLite recursive CTE, SQLite file | `r` 27.3, 5.95, 14.3 (13.81 to 14.66) and 18.3; the interpreted module reads 194.5, 91.9, 201.7 and 177.1. A lane-stage sweep of the same CTE cell read 13.39 in a different window | `experiments/aot-oracle/scripts/region-wasm.ts`; 7,183 blocks in 360 regions, a 14,476,917 B module |
+| SQLite lifted on x86, CTE and file | `r` 12.18 to 9.53 and 19.04 to 12.28 across the lifter changes; V8 per round 35.81 to 33.80 G instructions (CTE) and 77.60 to 64.68 G (file) | `perf stat` instruction counts, md5 of each output equal |
+| why lifted SQLite is slower than native on x86 | 13.0x (CTE) and 22.6x (file) native's host instructions at the same IPC (3.7 against 3.6); flags 24.6% and 15.9%, stack spills 20% and 28%, window checks 16.4% and 12.6% | `perf stat` and `perf` by symbol on the lifted module |
+| fsync barrier at widths 4 and 8 | 800 and 1,600 fsyncs, 0 refusals; exact at all three loss points; the barrier costs 6.9 to 7.2 rows per fsync at width 1 against 1.0 for the per-file path | `experiments/write-back/scripts/keeper-node.ts` |
+| the guest clock charged per iteration (virtual clock) | lag at most 247 ms against 2.4 to 4.4 s; the loaded probe gate hung 5 of 1,954 rounds against 0 of 1,490 on the default clock (p about 0.06) | `tests/unit/machine.test.ts`, the probe gate |
+| the statx cache on the site | churn 0.980 and 0.994 of cache-off (intervals include 1), `ls -l` 5.8% and 10.8% faster, 892 stale answers and 0 mismatches over renames, unlinks and chmods | `experiments/syscall-cost/scripts/cache.ts` |
+| folio 1.3.2 swap, one gigabyte | 102 cells, every cell exact; 24x to 28x native on the pool store, 5.5x to 13.5x tiered | `scripts/research/swap-gigabyte.ts` in folio |
+| a deployed Free isolate, memory kinds | each kind holds 240 MiB and a grow to 256 MiB is refused with -1, no reset | FREE probe Worker, 9 arms in separate objects |
+
+Not measured: the deployed pool cell (no pair formed in any cell), the isolate charge of the region module, and the
+lifted `cxx-static-alloc` rows. The FREE digest leg read `r_product` 0.99 to 3.28 at 64 MiB and 0.72 to 2.54 at 112
+MiB with its native control taken once after the run.
+
 ### Idle Machine, 24 Hours
 
 On Free (STUDENT account, 37 hours read, 24 hours tabulated) the idle machine used 47 requests,
@@ -2393,7 +2432,7 @@ compressed bytes once, and its cpio is the same.
 | after a restore the host calls `wasm_restored`: fresh host bytes reseed the crng, and the RCU stall and soft-lockup detectors reset | every copy of one checkpoint drew the same random numbers, and a restore more than 21 s after its checkpoint printed an RCU stall |
 | `mlock` and its family, `mincore`, `msync`, `madvise`; `memfd_create` | MMU-only in `mm/`, so they returned `ENOSYS`; without an MMU every page is resident, so each checks its range and succeeds, `msync` writes a shared file mapping back, and `MADV_DONTNEED` zeroes or rereads its range as an MMU kernel's next fault would. `MEMFD_CREATE` had come only with `TMPFS`, which needs an MMU |
 | a fork child's path, argument and iovec-array copies go through `wasm_user_string`, which scans for the NUL on the host (0026) | a fork child's `stat` made 9 host crossings and `open` 13; now 2 and 1 (`writev` 7 to 4), and a call's time falls 23-35% in `experiments/mmu/scripts/calls.ts` on paisley-park; a string with no NUL, or one that runs past the memory, returns `EFAULT` as Linux does at an unmapped page (19 refusal checks in `tests/c/fork.c`) |
-| `CONFIG_CGROUPS` with the cgroup2 filesystem, no controller (0028) | systemd mounts cgroup2 at start; the staged kernel grows 61,484 B (1.24%), a group costs 51 kB at 64 cpus, and an idle machine's free memory moves by 0 to about 20 pages (800 pages -42 kB, 1,200 pages -3 kB against a standard deviation of 23-99 kB) |
+| `CONFIG_CGROUPS` with the cgroup2 filesystem, no controller at first; patch 0060 later adds the pids and memory controllers (+84 KB vmlinux, -476 KiB boot memory) (0028) | systemd mounts cgroup2 at start; the staged kernel grows 61,484 B (1.24%), a group costs 51 kB at 64 cpus, and an idle machine's free memory moves by 0 to about 20 pages (800 pages -42 kB, 1,200 pages -3 kB against a standard deviation of 23-99 kB) |
 | path-query changes are counted by inode number as well (0029) | the statx cache dropped every answer when any `/bin` symlink's atime moved; the host keeps a fill on the counters of the inodes its path crossed |
 | generation counters for the fd table, credentials, memory map and signal handlers, with a per-task block, an exported address and `/proc/gmux_gens` (0030) | a guarded specialized path needs to know that state did not change; 0 missing bumps in 102 oracle steps, and the cost is inside the old kernel's spread on 8 marks (largest +16 ns on open-read-close) |
 | a stream relay between the host and the machine's own listeners: `hostnet.c`, four non-suspending imports, `lo` up in `rcS` (0031) | the machine's HTTP server needs inbound connections; see Serving a Guest's HTTP |
@@ -3108,3 +3147,13 @@ the project page was not read)
 [35] M. Trojnara, "stunnel," version 5.75, the TLS terminator in front of the local HTTPS test server, n.d.
 [Online]. Available: https://www.stunnel.org/ (version taken from the census build record; the project
 page was not read)
+
+[36] systemd project, "systemd," version 262, run as PID 1 in the unit transcript, n.d. [Online]. Available:
+https://systemd.io/ (version taken from the census build record; the project page was not read)
+
+[37] T. Miller and contributors, "sudo," version 1.9.17p2, built without PAM with a static sudoers, n.d.
+[Online]. Available: https://www.sudo.ws/ (version taken from the build record; the project page was not read)
+
+[38] nghttp2 contributors, "nghttp2," version 1.64.0, the HTTP/2 library curl links and the source of nghttpx,
+n.d. [Online]. Available: https://nghttp2.org/ (version taken from the build record; the project page was not
+read)
